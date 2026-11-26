@@ -27,7 +27,7 @@ from nautilus_trader.config import (
     LiveNodeConfig,
     StrategyConfig,
 )
-from nautilus_trader.live import LiveNode
+from nautilus_trader.live import LiveNode, LiveRiskEngineConfig
 from nautilus_trader.model import (
     TraderId,
     StrategyId,
@@ -393,6 +393,10 @@ async def cycle(index):
                 timeout_portfolio_secs=2,
                 timeout_disconnection_secs=1,
                 delay_post_stop_secs=0,
+                risk_engine=LiveRiskEngineConfig(
+                    max_order_submit_rate="100000/00:00:01",
+                    max_order_modify_rate="100000/00:00:01",
+                ),
                 data_clients={"CTRADER": DataClientConfig()},
                 exec_clients={"CTRADER": ExecutionClientConfig()},
             ),
