@@ -75,23 +75,85 @@ class CTraderExecutionClient(ExecutionClient):
         self._terminal = maps["terminal"]
         self._local = LocalOrders(self._spill)
 
+    def _count_spilled_deals(self, store):
+        return sum(len(record.get("deals", {})) for _, record in store.items(ORDER))
+
+    def _verify_spill_store(self, store):
+        """Reject reopen when acknowledged records or aliases are not self-consistent."""
+        if store.count(ORDER) == 0:
+            return
+        required = ("order", "deals", "filled")
+        for key, record in store.items(ORDER):
+            if type(record) is not dict:
+                raise ValueError("spill record must be a mapping")
+            for name in required:
+                if name not in record:
+                    raise ValueError(f"spill record missing {name}")
+            if type(record["deals"]) is not dict:
+                raise ValueError("spill deals must be a mapping")
+            for did in record["filled"]:
+                if str(did) not in record["deals"]:
+                    raise ValueError("spill filled deal absent from deals map")
+            cid = record.get("cid")
+            if cid:
+                owner = store.resolve(CID, cid)
+                if owner is not None and owner != key:
+                    raise ValueError("spill cid alias conflict")
+            for did in record["deals"]:
+                owner = store.resolve(DEAL, did)
+                if owner is not None and owner != key:
+                    raise ValueError("spill deal alias conflict")
+        for alias, key in store.aliases(DEAL):
+            record = store.get(ORDER, key)
+            if record is None or str(alias) not in record.get("deals", {}):
+                raise ValueError("spill deal alias conflict")
+        for alias, key in store.aliases(CID):
+            record = store.get(ORDER, key)
+            if record is None or record.get("cid") != alias:
+                raise ValueError("spill cid alias conflict")
+
     def _open_evidence_spill(self):
-        """Fresh per connection, exactly like the in-memory state it extends."""
+        """Open or reuse the spill store; never clear an existing acknowledged file."""
         directory = getattr(self.options, "evidence_spill_dir", None)
         if directory is None:
             return
-        if self._spill.store is None:
-            from pathlib import Path
-            from .durable import DurableHistory
+        if self._spill.store is not None:
+            self._spill.forget_cache()
+            self._spill.error = None
+            return
+        from pathlib import Path
+        from .durable import DurableHistory
 
-            store = DurableHistory(
-                Path(directory) / f"execution-evidence-{self.options.expected_login}.sqlite",
-                identity=f"ctrader-execution-evidence:{self.options.expected_login}",
-                max_bytes=self.options.evidence_spill_max_bytes,
-            )
-            self._spill = EvidenceSpill(store, hot_terminal=self.options.evidence_hot_terminal,
-                                        batch=self.options.evidence_spill_batch)
-            self._spill.store.reset([ORDER, DEAL, CID])
+        path = Path(directory) / f"execution-evidence-{self.options.expected_login}.sqlite"
+        identity = f"ctrader-execution-evidence:{self.options.expected_login}"
+        existed = path.is_file() and path.stat().st_size > 0
+        store = DurableHistory(
+            path,
+            identity=identity,
+            max_bytes=self.options.evidence_spill_max_bytes,
+        )
+        self._spill = EvidenceSpill(
+            store,
+            hot_terminal=self.options.evidence_hot_terminal,
+            batch=self.options.evidence_spill_batch,
+        )
+        if not existed:
+            store.reset([ORDER, DEAL, CID])
+            self._spilled_deals = 0
+        else:
+            try:
+                self._verify_spill_store(store)
+            except ValueError as error:
+                store.close()
+                self._spill = EvidenceSpill(
+                    None,
+                    hot_terminal=self.options.evidence_hot_terminal,
+                    batch=self.options.evidence_spill_batch,
+                )
+                raise RuntimeError(
+                    "execution evidence store failed reopen verification"
+                ) from error
+            self._spilled_deals = self._count_spilled_deals(store)
         self._spill.forget_cache()
         self._spill.error = None
 
@@ -123,7 +185,6 @@ class CTraderExecutionClient(ExecutionClient):
             ):
                 raise ValueError("Commission evidence/account mismatch")
             self._open_evidence_spill()
-            self._spilled_deals = 0
             self._bind_evidence()
             self._venue_clients.hot.update(
                 {int(oid): cid for oid, cid in snapshot.get("close_bindings", {}).items()}
@@ -581,16 +642,27 @@ class CTraderExecutionClient(ExecutionClient):
             or admitted[2] != str(report.quantity)
         ):
             raise ValueError("Broker execution differs from admitted order")
-        new_fills = [d for d in raws if decode("deal", d)["deal_status"] in (2, 3)
-                     and integer(d["dealId"]) not in record["filled"]]
+        stored_deals = record["deals"]
+        for raw in raws:
+            deal = decode("deal", raw)
+            if deal["deal_status"] not in (2, 3):
+                continue
+            did = str(integer(raw["dealId"]))
+            if did not in stored_deals:
+                self._pending_recovery.discard(oid)
+                raise RuntimeError(
+                    "Late lifecycle change for spilled order requires reconciliation"
+                )
+            if raw != stored_deals[did]:
+                raise ValueError("Conflicting authoritative deal replay")
         terminal = report.order_status.name in ("REJECTED", "CANCELED", "EXPIRED", "FILLED")
         if record["terminal"] is not None and terminal and record["terminal"] != report.order_status.name:
             raise ValueError("Conflicting terminal order state")
-        if new_fills or (terminal and record["terminal"] is None):
-            # The live order object was released after acknowledgement; never
-            # project new lifecycle facts onto a reconstructed order.
+        if record["terminal"] is None and terminal:
             self._pending_recovery.discard(oid)
-            raise RuntimeError("Late lifecycle change for spilled order requires reconciliation")
+            raise RuntimeError(
+                "Late lifecycle change for spilled order requires reconciliation"
+            )
         # Exact replay: restore the spilled view instead of the hot copy just written.
         self._venue_clients.hot.pop(oid, None)
         if oid in self._orders.hot:

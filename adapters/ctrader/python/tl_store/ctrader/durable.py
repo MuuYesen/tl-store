@@ -131,6 +131,11 @@ class DurableHistory:
         row = self._db.execute("SELECT key FROM aliases WHERE ns=? AND alias=?", (ns, str(alias))).fetchone()
         return None if row is None else row[0]
 
+    def aliases(self, ns):
+        self._check()
+        for alias, key in self._db.execute("SELECT alias,key FROM aliases WHERE ns=?", (ns,)):
+            yield alias, key
+
     def count(self, ns):
         self._check()
         return self._db.execute("SELECT COUNT(*) FROM records WHERE ns=?", (ns,)).fetchone()[0]

@@ -1,17 +1,34 @@
 """Acknowledged spill of terminal execution evidence keeps every lookup and replay decision."""
+import sqlite3
 import tempfile
 from types import MethodType, SimpleNamespace
 
 import pytest
 from nautilus_trader import model as m
 
+from tl_store.ctrader import execution
 from tl_store.ctrader.durable import DurabilityUnavailable, DurableHistory
 from tl_store.ctrader.evidence import EvidenceSpill, evidence_maps, LocalOrders
 from tl_store.ctrader.execution import CTraderExecutionClient
 
 STAMP = 1795652874000
 METHODS = ("_retained_terminal", "_spill_terminal", "_evidence_totals", "_drop_hot", "_spill_record",
-           "_replay_spilled", "_prune_evidence", "_bind_evidence", "_open_evidence_spill")
+           "_replay_spilled", "_prune_evidence", "_bind_evidence", "_open_evidence_spill",
+           "_verify_spill_store", "_count_spilled_deals")
+
+
+@pytest.fixture(autouse=True)
+def mock_decode(monkeypatch):
+    """Host tests run without the ctrader native decode extension."""
+
+    def decode(kind, raw):
+        if kind == "order":
+            return {"order_status": int(raw["orderStatus"])}
+        if kind == "deal":
+            return {"deal_status": int(raw["dealStatus"]), "deal_id": int(raw["dealId"])}
+        raise AssertionError(f"unexpected decode kind {kind}")
+
+    monkeypatch.setattr(execution, "decode", decode)
 
 
 def order_row(oid, status=2, cid=None):
@@ -144,8 +161,14 @@ def test_late_report_for_spilled_order_replays_or_fails_closed():
         c._orders[1] = order_row(1, 2, "C1")  # transient hot copy written by apply
         c._replay_spilled(1, record, report(1), [deal_row(1, 10)])
         assert 1 not in c._orders.hot and c._orders[1] == order_row(1, 2, "C1")
+        c._orders[1] = order_row(1, 2, "C1")
+        c._replay_spilled(1, record, report(1), [deal_row(1, 10)])  # exact duplicate is legal
         with pytest.raises(RuntimeError, match="requires reconciliation"):
             c._replay_spilled(1, record, report(1), [deal_row(1, 10), deal_row(1, 11)])
+        bumped = deal_row(1, 10)
+        bumped["executionPrice"] = "59999.00"
+        with pytest.raises(ValueError, match="Conflicting authoritative deal"):
+            c._replay_spilled(1, record, report(1), [bumped])
         with pytest.raises(ValueError, match="Conflicting terminal"):
             c._replay_spilled(1, record, report(1, "CANCELED"), [deal_row(1, 10)])
         with pytest.raises(ValueError, match="differs from admitted"):
@@ -162,10 +185,43 @@ def test_total_bound_and_reconnect_reset_match_memory_semantics():
         assert sorted(c._orders) == sorted(reference._orders)
         assert "C1" not in c._local and "C1" not in reference._local
         spilled_before = c._spill.count()
+        deals_before = c._spilled_deals
         c._open_evidence_spill()
         c._bind_evidence()
         assert c._spill.count() == spilled_before
+        assert c._spilled_deals == deals_before
         assert len(c._orders.hot) == 0
+
+
+def test_new_process_reopens_spill_without_resetting_acknowledged_records():
+    with tempfile.TemporaryDirectory() as directory:
+        first = client(directory)
+        for oid in range(1, 25):
+            admit(first, oid, deals=2 if oid % 5 == 0 else 1)
+        saved_orders = first._spill.count()
+        saved_deals = first._spilled_deals
+        assert saved_orders > 0 and saved_deals > 0
+        first._spill.store.close()
+        first._spill.store = None
+        second = client(directory)
+        assert second._spill.count() == saved_orders
+        assert second._spilled_deals == saved_deals
+
+
+def test_corrupt_spill_alias_rejects_reopen_instead_of_silent_clear():
+    with tempfile.TemporaryDirectory() as directory:
+        c = client(directory)
+        admit(c, 1)
+        admit(c, 2)
+        path = c._spill.store.path
+        c._spill.store.close()
+        c._spill.store = None
+        db = sqlite3.connect(path)
+        db.execute("UPDATE aliases SET key=? WHERE ns='deal' AND alias=?", ("1", "20"))
+        db.commit()
+        db.close()
+        with pytest.raises(RuntimeError, match="reopen verification"):
+            client(directory)
 
 
 def test_store_identity_and_single_owner():
