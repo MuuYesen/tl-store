@@ -1,4 +1,5 @@
 """Acknowledged spill of terminal execution evidence keeps every lookup and replay decision."""
+import asyncio
 import sqlite3
 import tempfile
 from types import MethodType, SimpleNamespace
@@ -12,7 +13,7 @@ from tl_store.ctrader.evidence import EvidenceSpill, evidence_maps, LocalOrders
 from tl_store.ctrader.execution import CTraderExecutionClient
 
 STAMP = 1795652874000
-METHODS = ("_retained_terminal", "_spill_terminal", "_evidence_totals", "_drop_hot", "_spill_record",
+METHODS = ("_apply_order_details", "_retained_terminal", "_spill_terminal", "_evidence_totals", "_drop_hot", "_spill_record",
            "_replay_spilled", "_prune_evidence", "_bind_evidence", "_open_evidence_spill",
            "_verify_spill_store", "_count_spilled_deals")
 
@@ -25,7 +26,8 @@ def mock_decode(monkeypatch):
         if kind == "order":
             return {"order_status": int(raw["orderStatus"])}
         if kind == "deal":
-            return {"deal_status": int(raw["dealStatus"]), "deal_id": int(raw["dealId"])}
+            return {"deal_status": int(raw["dealStatus"]), "deal_id": int(raw["dealId"]),
+                    "order_id": int(raw["orderId"])}
         raise AssertionError(f"unexpected decode kind {kind}")
 
     monkeypatch.setattr(execution, "decode", decode)
@@ -249,3 +251,27 @@ if __name__ == "__main__":
     import sys
 
     sys.exit(pytest.main([__file__, "-q"]))
+
+
+
+def test_duplicate_cold_report_does_not_duplicate_hot_rows_when_native_order_is_cached(tmp_path):
+    c = client(str(tmp_path))
+    for oid in range(1, 20):
+        admit(c, oid)
+    assert 1 not in c._orders.hot
+    before = c._evidence_totals()
+    prepared_report = report(1)
+    prepared_report.client_order_id = "C1"
+    c.cache = SimpleNamespace(order=lambda _cid: Admitted("C1"))
+    existing = deal_row(1, 10)
+    detail = {"order": order_row(1, 2, "C1"), "deal": [existing]}
+
+    asyncio.run(c._apply_order_details(1, detail, prepared=({}, {10: existing}, prepared_report)))
+    assert c._evidence_totals() == before
+    assert 1 not in c._orders.hot
+
+    late = deal_row(1, 11)
+    with pytest.raises(RuntimeError, match="requires reconciliation"):
+        asyncio.run(c._apply_order_details(1, detail, prepared=({}, {10: existing, 11: late}, prepared_report)))
+    assert c._evidence_totals() == before
+    assert 11 not in c._deals

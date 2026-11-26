@@ -437,24 +437,26 @@ class CTraderExecutionClient(ExecutionClient):
         if prepared is None:
             return
         order, by_id, report = prepared
-        self._orders[oid] = detail["order"]
-        self._deals.update(by_id)
-        self._deals_by_order[oid] = by_id
         raws = list(by_id.values())
+        spilled = self._spill.record(oid)
+        if spilled is None:
+            self._orders[oid] = detail["order"]
+            self._deals.update(by_id)
+            self._deals_by_order[oid] = by_id
         if report is None:
             self._pending_recovery.add(oid)
             if len(self._pending_recovery) > self.options.queue_capacity:
                 raise RuntimeError("Unresolved lifecycle evidence bound exceeded")
             self._prune_evidence()
             return
+        if spilled is not None:
+            self._replay_spilled(oid, spilled, report, raws)
+            self._pending_recovery.discard(oid)
+            self._prune_evidence()
+            return
         self._pending_recovery.discard(oid)
         cid = report.client_order_id
         local = (self.cache.order(cid) if cid else None) or self._local.get(str(cid))
-        spilled = self._spill.record(oid) if local is None else None
-        if spilled is not None:
-            self._replay_spilled(oid, spilled, report, raws)
-            self._prune_evidence()
-            return
         if local is None:
             fills = [
                 fill_report(
@@ -645,7 +647,6 @@ class CTraderExecutionClient(ExecutionClient):
                 continue
             did = str(integer(raw["dealId"]))
             if did not in stored_deals:
-                self._pending_recovery.discard(oid)
                 raise RuntimeError(
                     "Late lifecycle change for spilled order requires reconciliation"
                 )
@@ -655,7 +656,6 @@ class CTraderExecutionClient(ExecutionClient):
         if record["terminal"] is not None and terminal and record["terminal"] != report.order_status.name:
             raise ValueError("Conflicting terminal order state")
         if record["terminal"] is None and terminal:
-            self._pending_recovery.discard(oid)
             raise RuntimeError(
                 "Late lifecycle change for spilled order requires reconciliation"
             )
