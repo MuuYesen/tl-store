@@ -79,6 +79,11 @@ class CTraderConfig:
     request_timeout_ms: int = 10000
     credentials: CTraderCredentials | None = field(default=None, repr=False)
     resolve_asset_classes: bool = False
+    # Optional acknowledged spill of terminal execution evidence; None keeps it in memory.
+    evidence_spill_dir: str | None = None
+    evidence_hot_terminal: int = 256
+    evidence_spill_batch: int = 32
+    evidence_spill_max_bytes: int = 64 * 1024 * 1024
 
     def __post_init__(self):
         if isinstance(self.expected_login, bool) or not isinstance(self.expected_login, int) or self.expected_login <= 0:
@@ -110,5 +115,13 @@ class CTraderConfig:
             or self.request_timeout_ms <= 0
         ):
             raise ValueError("Invalid bounded transport configuration")
+        if self.evidence_spill_dir is not None and (
+            not isinstance(self.evidence_spill_dir, str) or not Path(self.evidence_spill_dir).is_absolute()
+            or '..' in Path(self.evidence_spill_dir).parts
+        ):
+            raise ValueError("Absolute evidence spill directory required")
+        if any(type(v) is not int or v <= 0 for v in (self.evidence_hot_terminal, self.evidence_spill_batch,
+                                                       self.evidence_spill_max_bytes)):
+            raise ValueError("Positive evidence spill bounds required")
         if self.economics and self.economics.trader_login != self.expected_login:
             raise ValueError("Fee evidence belongs to another login")

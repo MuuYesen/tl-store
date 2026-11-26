@@ -1,0 +1,189 @@
+"""Acknowledged spill of terminal execution evidence keeps every lookup and replay decision."""
+import tempfile
+from types import MethodType, SimpleNamespace
+
+import pytest
+from nautilus_trader import model as m
+
+from tl_store.ctrader.durable import DurabilityUnavailable, DurableHistory
+from tl_store.ctrader.evidence import EvidenceSpill, evidence_maps, LocalOrders
+from tl_store.ctrader.execution import CTraderExecutionClient
+
+STAMP = 1795652874000
+METHODS = ("_retained_terminal", "_spill_terminal", "_evidence_totals", "_drop_hot", "_spill_record",
+           "_replay_spilled", "_prune_evidence", "_bind_evidence", "_open_evidence_spill")
+
+
+def order_row(oid, status=2, cid=None):
+    raw = {"orderId": oid, "positionId": 9000 + oid, "orderType": 1, "orderStatus": status, "timeInForce": 3,
+           "executedVolume": 1, "executionPrice": "60000.01", "utcLastUpdateTimestamp": STAMP + oid,
+           "tradeData": {"symbolId": 1, "volume": 1, "tradeSide": 1, "openTimestamp": STAMP}}
+    if cid:
+        raw["clientOrderId"] = cid
+    return raw
+
+
+def deal_row(oid, did, status=2):
+    return {"dealId": did, "orderId": oid, "positionId": 9000 + oid, "symbolId": 1, "volume": 1, "filledVolume": 1,
+            "tradeSide": 1, "dealStatus": status, "createTimestamp": STAMP, "executionTimestamp": STAMP + 1,
+            "executionPrice": "60000.01", "commission": 1, "moneyDigits": 2}
+
+
+class Admitted:
+    def __init__(self, cid):
+        self.client_order_id = cid
+        self.instrument_id = m.InstrumentId.from_str("BTCUSD.CTRADER")
+        self.side = m.OrderSide.BUY
+        self.quantity = m.Quantity.from_str("0.01")
+
+
+def client(directory=None, *, bound=100000, hot=4, batch=2, max_bytes=64 * 1024 * 1024):
+    c = SimpleNamespace(options=SimpleNamespace(max_history_records=bound, expected_login=123,
+                                                evidence_spill_dir=directory, evidence_hot_terminal=hot,
+                                                evidence_spill_batch=batch, evidence_spill_max_bytes=max_bytes),
+                        _terminal_rows={}, _pending_recovery=set(), _spilled_deals=0,
+                        _spill=EvidenceSpill(None, hot_terminal=1, batch=1))
+    for name in METHODS:
+        setattr(c, name, MethodType(getattr(CTraderExecutionClient, name), c))
+    c._bind_evidence()
+    if directory is not None:
+        c._open_evidence_spill()
+        c._bind_evidence()
+    return c
+
+
+def admit(c, oid, *, status=2, deals=1, reducing=False):
+    cid = f"C{oid}"
+    raw = order_row(oid, status, None if reducing else cid)
+    c._orders[oid] = raw
+    if reducing:
+        c._venue_clients[oid] = cid
+    c._local[cid] = Admitted(cid)
+    c._accepted.add(cid)
+    by = {}
+    for n in range(deals):
+        did = oid * 10 + n
+        by[did] = deal_row(oid, did)
+        c._filled[(oid, did)] = None
+    c._deals.update(by)
+    c._deals_by_order[oid] = by
+    if status in (2, 3, 4, 5):
+        c._terminal[oid] = m.OrderStatus.FILLED
+    c._prune_evidence()
+
+
+def view(c, oids):
+    out = {}
+    for oid in oids:
+        cid = f"C{oid}"
+        out[oid] = dict(order=c._orders.get(oid), by_order=c._deals_by_order.get(oid),
+                        deals={did: c._deals.get(did) for did in (oid * 10, oid * 10 + 1)},
+                        filled=[(oid, d) in c._filled for d in (oid * 10, oid * 10 + 1)],
+                        terminal=c._terminal.get(oid), venue=c._venue_clients.get(oid),
+                        accepted=cid in c._accepted, admitted=cid in c._local)
+    return out
+
+
+def test_spill_bounds_hot_evidence_and_preserves_every_lookup():
+    with tempfile.TemporaryDirectory() as directory:
+        spilled, reference = client(directory), client(None)
+        for oid in range(1, 41):
+            for c in (spilled, reference):
+                admit(c, oid, deals=2 if oid % 7 == 0 else 1, reducing=oid % 3 == 0)
+        assert len(spilled._orders.hot) <= 4 + 2 and spilled._spill.count() >= 34
+        assert len(reference._orders.hot) == 40
+        assert view(spilled, range(1, 42)) == view(reference, range(1, 42))
+        assert list(spilled._orders) == list(reference._orders)
+        assert sorted(spilled._deals) == sorted(reference._deals)
+        assert spilled._evidence_totals() == (40, 40 + 5)
+
+
+def test_active_and_pending_orders_are_never_spilled():
+    with tempfile.TemporaryDirectory() as directory:
+        c = client(directory)
+        admit(c, 1, status=1)  # accepted, not terminal
+        c._pending_recovery.add(2)
+        admit(c, 2)
+        for oid in range(3, 30):
+            admit(c, oid)
+        assert 1 in c._orders.hot and 2 in c._orders.hot
+        assert c._spill.record(1) is None and c._spill.record(2) is None
+
+
+def test_failed_acknowledgement_evicts_nothing():
+    with tempfile.TemporaryDirectory() as directory:
+        c = client(directory)
+
+        def refuse(records):
+            raise DurabilityUnavailable("disk full")
+
+        c._spill.store.put_many = refuse
+        for oid in range(1, 20):
+            admit(c, oid)
+        assert len(c._orders.hot) == 19 and c._spill.count() == 0
+        assert c._spill.error == "disk full"
+    with tempfile.TemporaryDirectory() as directory:
+        tiny = client(directory, max_bytes=4096)
+        for oid in range(1, 20):
+            admit(tiny, oid)
+        assert len(tiny._orders.hot) == 19 and tiny._spill.error
+
+
+def report(oid, status="FILLED", side=m.OrderSide.BUY, qty="0.01"):
+    return SimpleNamespace(instrument_id=m.InstrumentId.from_str("BTCUSD.CTRADER"), order_side=side,
+                           quantity=m.Quantity.from_str(qty), order_status=getattr(m.OrderStatus, status))
+
+
+def test_late_report_for_spilled_order_replays_or_fails_closed():
+    with tempfile.TemporaryDirectory() as directory:
+        c = client(directory)
+        for oid in range(1, 20):
+            admit(c, oid)
+        record = c._spill.record(1)
+        assert record is not None
+        c._orders[1] = order_row(1, 2, "C1")  # transient hot copy written by apply
+        c._replay_spilled(1, record, report(1), [deal_row(1, 10)])
+        assert 1 not in c._orders.hot and c._orders[1] == order_row(1, 2, "C1")
+        with pytest.raises(RuntimeError, match="requires reconciliation"):
+            c._replay_spilled(1, record, report(1), [deal_row(1, 10), deal_row(1, 11)])
+        with pytest.raises(ValueError, match="Conflicting terminal"):
+            c._replay_spilled(1, record, report(1, "CANCELED"), [deal_row(1, 10)])
+        with pytest.raises(ValueError, match="differs from admitted"):
+            c._replay_spilled(1, record, report(1, side=m.OrderSide.SELL), [deal_row(1, 10)])
+
+
+def test_total_bound_and_reconnect_reset_match_memory_semantics():
+    with tempfile.TemporaryDirectory() as directory:
+        c, reference = client(directory, bound=10), client(None, bound=10)
+        for oid in range(1, 30):
+            admit(c, oid)
+            admit(reference, oid)
+        assert c._evidence_totals() == reference._evidence_totals() == (10, 10)
+        assert sorted(c._orders) == sorted(reference._orders)
+        assert "C1" not in c._local and "C1" not in reference._local
+        spilled_before = c._spill.count()
+        c._open_evidence_spill()
+        c._bind_evidence()
+        assert c._spill.count() == spilled_before
+        assert len(c._orders.hot) == 0
+
+
+def test_store_identity_and_single_owner():
+    with tempfile.TemporaryDirectory() as directory:
+        path = f"{directory}/h.sqlite"
+        store = DurableHistory(path, identity="a")
+        with pytest.raises(RuntimeError, match="already owned"):
+            DurableHistory(path, identity="a")
+        store.put("order", 1, {"x": 1})
+        store.close()
+        with pytest.raises(ValueError, match="identity mismatch"):
+            DurableHistory(path, identity="b")
+        again = DurableHistory(path, identity="a")
+        assert again.get("order", 1) == {"x": 1}
+        again.close()
+
+
+if __name__ == "__main__":
+    import sys
+
+    sys.exit(pytest.main([__file__, "-q"]))

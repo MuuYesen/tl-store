@@ -4,6 +4,7 @@ import random
 from types import MethodType, SimpleNamespace
 
 from tl_store.ctrader import execution
+from tl_store.ctrader.evidence import EvidenceSpill
 from tl_store.ctrader.execution import CTraderExecutionClient
 from tl_store.ctrader.reports import decode
 
@@ -41,11 +42,25 @@ def reference_prune(self):
 
 
 def client(bound):
-    c = SimpleNamespace(options=SimpleNamespace(max_history_records=bound), _orders={}, _deals={},
-                        _deals_by_order={}, _venue_clients={}, _local={}, _accepted=set(), _filled={},
-                        _terminal={}, _pending_recovery=set(), _terminal_rows={})
-    c._retained_terminal = MethodType(CTraderExecutionClient._retained_terminal, c)
+    """Spill disabled: the in-memory maps must behave exactly like the previous dicts."""
+    c = SimpleNamespace(options=SimpleNamespace(max_history_records=bound), _pending_recovery=set(),
+                        _terminal_rows={}, _spilled_deals=0, _spill=EvidenceSpill(None, hot_terminal=1, batch=1))
+    for name in ("_retained_terminal", "_spill_terminal", "_evidence_totals", "_drop_hot", "_bind_evidence"):
+        setattr(c, name, MethodType(getattr(CTraderExecutionClient, name), c))
+    c._bind_evidence()
     return c
+
+
+def plain(c):
+    for name in ("_orders", "_deals", "_deals_by_order", "_venue_clients", "_local", "_accepted", "_filled",
+                 "_terminal"):
+        setattr(c, name, getattr(c, name).hot)
+    return c
+
+
+def state(c, name):
+    value = getattr(c, name)
+    return getattr(value, "hot", value)
 
 
 STATE = ("_orders", "_deals", "_deals_by_order", "_venue_clients", "_local", "_accepted", "_filled",
@@ -53,7 +68,7 @@ STATE = ("_orders", "_deals", "_deals_by_order", "_venue_clients", "_local", "_a
 
 
 def snapshot(c):
-    return {k: copy.deepcopy(getattr(c, k)) for k in STATE}
+    return {k: copy.deepcopy(state(c, k)) if k != "_local" else sorted(state(c, k)) for k in STATE}
 
 
 def outcome(fn):
@@ -87,7 +102,7 @@ def test_cached_prune_matches_full_decode_on_random_lifecycles():
     for seed in range(40):
         rng = random.Random(seed)
         bound = rng.randint(1, 12)
-        new, old = client(bound), client(bound)
+        new, old = client(bound), plain(client(bound))
         oid = 0
         for step in range(250):
             action = rng.random()
