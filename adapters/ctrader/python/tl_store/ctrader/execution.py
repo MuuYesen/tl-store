@@ -153,6 +153,35 @@ class CTraderExecutionClient(ExecutionClient):
         self._spill.forget_cache()
         self._spill.error = None
 
+    def _load_evidence_snapshot(self, snapshot):
+        """Bind the authenticated snapshot without shadowing durable history."""
+        cold = self._spill.record
+        for oid, cid in snapshot.get("close_bindings", {}).items():
+            oid = int(oid)
+            saved = cold(oid)
+            if saved is None:
+                self._venue_clients[oid] = cid
+            elif saved["cid"] != cid:
+                raise ValueError("Broker snapshot conflicts with cold client binding")
+        for raw in snapshot["orders"]:
+            oid = integer(raw["orderId"])
+            saved = cold(oid)
+            if saved is None:
+                self._orders[oid] = raw
+            elif raw != saved["order"]:
+                raise ValueError("Broker snapshot conflicts with cold order")
+        for raw in snapshot["deals"]:
+            oid, did = integer(raw["orderId"]), integer(raw["dealId"])
+            saved = cold(oid)
+            if saved is None:
+                if self._spill.order_for_deal(did) is not None:
+                    raise ValueError("Broker snapshot conflicts with cold deal binding")
+                self._deals[did] = raw
+                self._deals_by_order.hot.setdefault(oid, {})[did] = raw
+            elif saved["deals"].get(str(did)) != raw:
+                raise ValueError("Broker snapshot conflicts with cold deal")
+        self._terminal_rows = {}
+
     async def _connect(self):
         try:
             self.transport = await self.session.acquire(execution=True)
@@ -182,14 +211,7 @@ class CTraderExecutionClient(ExecutionClient):
                 raise ValueError("Commission evidence/account mismatch")
             self._open_evidence_spill()
             self._bind_evidence()
-            self._venue_clients.hot.update(
-                {int(oid): cid for oid, cid in snapshot.get("close_bindings", {}).items()}
-            )
-            self._orders.hot.update({integer(r["orderId"]): r for r in snapshot["orders"]})
-            self._terminal_rows = {}
-            self._deals.hot.update({integer(r["dealId"]): r for r in snapshot["deals"]})
-            for did, raw in self._deals.hot.items():
-                self._deals_by_order.hot.setdefault(integer(raw["orderId"]), {})[did] = raw
+            self._load_evidence_snapshot(snapshot)
             self._positions = {
                 integer(r["positionId"]): r
                 for r in snapshot["reconcile"].get("position", [])
@@ -316,7 +338,12 @@ class CTraderExecutionClient(ExecutionClient):
                 if order:
                     oid = integer(order["orderId"])
                     if event.get("local_client_order_id"):
-                        self._venue_clients[oid] = event["local_client_order_id"]
+                        cid = event["local_client_order_id"]
+                        saved = self._spill.record(oid)
+                        if saved is None:
+                            self._venue_clients[oid] = cid
+                        elif saved["cid"] != cid:
+                            raise ValueError("Cold order client order binding conflict")
                     recover = await self._process_execution_payload(oid, payload)
                 if payload.get("position"):
                     p = payload["position"]
@@ -600,8 +627,11 @@ class CTraderExecutionClient(ExecutionClient):
         spill = self._spill
         if spill.store is None or spill.error is not None:
             return
-        terminal = [oid for oid, row in self._orders.hot.items()
-                    if self._retained_terminal(oid, row) and oid not in self._pending_recovery]
+        # Keep canceled, expired and rejected orders on the native path. Their
+        # terminal status alone does not prove that execution evidence is complete.
+        terminal = [oid for oid in self._orders.hot
+                    if self._terminal.hot.get(oid) == m.OrderStatus.FILLED
+                    and oid not in self._pending_recovery]
         excess = len(terminal) - spill.hot_terminal
         if excess < spill.batch:
             return
@@ -633,6 +663,8 @@ class CTraderExecutionClient(ExecutionClient):
 
     def _replay_spilled(self, oid, record, report, raws):
         """A late report for a spilled order may only repeat acknowledged facts."""
+        if record["cid"] is not None and str(report.client_order_id) != record["cid"]:
+            raise ValueError("Cold order client order binding conflict")
         admitted = record.get("admitted")
         if admitted is not None and (
             admitted[0] != str(report.instrument_id)
@@ -672,11 +704,12 @@ class CTraderExecutionClient(ExecutionClient):
         bound = self.options.max_history_records
         orders, deals = self._evidence_totals()
         if orders > bound and self._spill.count():
-            remove = self._spill.store.oldest(ORDER, orders - bound)
-            for key in remove:
-                record = self._spill.record(int(key))
-                self._spilled_deals -= len(record["deals"])
+            excess = orders - bound
+            oldest = self._spill.store.oldest(ORDER, excess + len(self._pending_recovery))
+            remove = [key for key in oldest if int(key) not in self._pending_recovery][:excess]
+            removed_deals = sum(len(self._spill.record(int(key))["deals"]) for key in remove)
             self._spill.store.delete(ORDER, remove, alias_namespaces=(DEAL, CID))
+            self._spilled_deals -= removed_deals
             self._spill.forget_cache()
             orders, deals = self._evidence_totals()
         if orders > bound:

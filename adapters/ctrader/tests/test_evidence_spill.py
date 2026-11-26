@@ -13,7 +13,7 @@ from tl_store.ctrader.evidence import EvidenceSpill, evidence_maps, LocalOrders
 from tl_store.ctrader.execution import CTraderExecutionClient
 
 STAMP = 1795652874000
-METHODS = ("_apply_order_details", "_retained_terminal", "_spill_terminal", "_evidence_totals", "_drop_hot", "_spill_record",
+METHODS = ("_load_evidence_snapshot", "_apply_order_details", "_retained_terminal", "_spill_terminal", "_evidence_totals", "_drop_hot", "_spill_record",
            "_replay_spilled", "_prune_evidence", "_bind_evidence", "_open_evidence_spill",
            "_verify_spill_store", "_count_spilled_deals")
 
@@ -87,7 +87,8 @@ def admit(c, oid, *, status=2, deals=1, reducing=False):
     c._deals.update(by)
     c._deals_by_order[oid] = by
     if status in (2, 3, 4, 5):
-        c._terminal[oid] = m.OrderStatus.FILLED
+        c._terminal[oid] = {2: m.OrderStatus.FILLED, 3: m.OrderStatus.REJECTED,
+                            4: m.OrderStatus.EXPIRED, 5: m.OrderStatus.CANCELED}[status]
     c._prune_evidence()
 
 
@@ -150,7 +151,8 @@ def test_failed_acknowledgement_evicts_nothing():
 
 def report(oid, status="FILLED", side=m.OrderSide.BUY, qty="0.01"):
     return SimpleNamespace(instrument_id=m.InstrumentId.from_str("BTCUSD.CTRADER"), order_side=side,
-                           quantity=m.Quantity.from_str(qty), order_status=getattr(m.OrderStatus, status))
+                           quantity=m.Quantity.from_str(qty), order_status=getattr(m.OrderStatus, status),
+                           client_order_id=m.ClientOrderId(f"C{oid}"))
 
 
 def test_late_report_for_spilled_order_replays_or_fails_closed():
@@ -275,3 +277,61 @@ def test_duplicate_cold_report_does_not_duplicate_hot_rows_when_native_order_is_
         asyncio.run(c._apply_order_details(1, detail, prepared=({}, {10: existing, 11: late}, prepared_report)))
     assert c._evidence_totals() == before
     assert 11 not in c._deals
+
+
+
+def test_restart_snapshot_does_not_reload_acknowledged_evidence_into_memory(tmp_path):
+    first = client(str(tmp_path), hot=1, batch=1)
+    for oid in (1, 2, 3):
+        admit(first, oid, reducing=True)
+    first._spill.store.close()
+
+    restored = client(str(tmp_path), hot=1, batch=1)
+    snapshot = {
+        "orders": [order_row(1), order_row(3)],
+        "deals": [deal_row(1, 10), deal_row(3, 30)],
+        "close_bindings": {"1": "C1", "3": "C3"},
+    }
+    restored._load_evidence_snapshot(snapshot)
+    assert list(restored._orders.hot) == [3]
+    assert list(restored._deals.hot) == [30]
+    assert list(restored._venue_clients.hot) == [3]
+    assert restored._venue_clients[1] == "C1"
+    assert restored._evidence_totals() == (3, 3)
+    restored._spill.store.close()
+
+
+def test_restart_rejects_conflicting_snapshot_for_cold_deal(tmp_path):
+    c = client(str(tmp_path), hot=1, batch=1)
+    admit(c, 1)
+    admit(c, 2)
+    changed_deal = dict(deal_row(1, 10), executionPrice="59999.00")
+    with pytest.raises(ValueError, match="snapshot conflicts with cold deal"):
+        c._load_evidence_snapshot({"orders": [order_row(1, cid="C1")], "deals": [changed_deal]})
+    assert c._spill.record(1)["deals"]["10"] == deal_row(1, 10)
+    assert 10 not in c._deals.hot
+    c._spill.store.close()
+
+
+
+def test_orders_that_can_receive_late_fills_keep_native_projection_hot(tmp_path):
+    c = client(str(tmp_path), hot=1, batch=1)
+    for oid, status in enumerate((5, 4, 3, 2, 2), 1):
+        admit(c, oid, status=status)
+    assert {1, 2, 3}.issubset(c._orders.hot)
+    assert all(c._local.hot.get(f"C{oid}") is not None for oid in (1, 2, 3))
+    assert c._spill.record(4) is not None
+    c._spill.store.close()
+
+
+
+def test_cold_replay_cannot_rebind_client_order_id(tmp_path):
+    c = client(str(tmp_path), hot=1, batch=1)
+    admit(c, 1, reducing=True)
+    admit(c, 2)
+    wrong = report(1)
+    wrong.client_order_id = m.ClientOrderId("different")
+    with pytest.raises(ValueError, match="client order binding"):
+        c._replay_spilled(1, c._spill.record(1), wrong, [deal_row(1, 10)])
+    assert c._venue_clients[1] == "C1"
+    c._spill.store.close()
