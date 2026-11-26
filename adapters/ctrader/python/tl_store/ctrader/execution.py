@@ -62,6 +62,7 @@ class CTraderExecutionClient(ExecutionClient):
         self._accepted = set()
         self._filled = {}
         self._terminal = {}
+        self._terminal_rows = {}
         self._projection = asyncio.Lock()
         self._account = None
         self._ready = False
@@ -98,6 +99,7 @@ class CTraderExecutionClient(ExecutionClient):
                 int(oid): cid for oid, cid in snapshot.get("close_bindings", {}).items()
             }
             self._orders = {integer(r["orderId"]): r for r in snapshot["orders"]}
+            self._terminal_rows = {}
             self._deals = {integer(r["dealId"]): r for r in snapshot["deals"]}
             self._deals_by_order = {}
             for did, raw in self._deals.items():
@@ -425,7 +427,9 @@ class CTraderExecutionClient(ExecutionClient):
                 m.LiquiditySide.NO_LIQUIDITY_SIDE,
                 fill.ts_event,
             )
-            self._filled[identity] = deal
+            # Only the identity gates replay; the decoded deal is never read back
+            # and the raw deal stays in _deals, so keep no second copy per fill.
+            self._filled[identity] = None
         terminal = report.order_status in (
             m.OrderStatus.REJECTED,
             m.OrderStatus.CANCELED,
@@ -452,13 +456,23 @@ class CTraderExecutionClient(ExecutionClient):
                 self._terminal[oid] = report.order_status
         self._prune_evidence()
 
+    def _retained_terminal(self, oid, row):
+        # Stored rows are replaced, never mutated, so the canonical status of
+        # one row object is decoded once instead of on every pruning pass.
+        cached = self._terminal_rows.get(oid)
+        if cached is not None and cached[0] is row:
+            return cached[1]
+        terminal = decode("order", row)["order_status"] in (2, 3, 4, 5)
+        self._terminal_rows[oid] = (row, terminal)
+        return terminal
+
     def _prune_evidence(self):
         bound = self.options.max_history_records
         if len(self._orders) > bound:
             removable = [
                 oid
                 for oid, row in self._orders.items()
-                if decode("order", row)["order_status"] in (2, 3, 4, 5)
+                if self._retained_terminal(oid, row)
                 and oid not in self._pending_recovery
             ]
             for oid in removable[: len(self._orders) - bound]:
@@ -466,6 +480,7 @@ class CTraderExecutionClient(ExecutionClient):
                     oid
                 )
                 self._venue_clients.pop(oid, None)
+                self._terminal_rows.pop(oid, None)
                 self._orders.pop(oid, None)
                 self._terminal.pop(oid, None)
                 if cid:
