@@ -27,7 +27,7 @@ def mock_decode(monkeypatch):
             return {"order_status": int(raw["orderStatus"])}
         if kind == "deal":
             return {"deal_status": int(raw["dealStatus"]), "deal_id": int(raw["dealId"]),
-                    "order_id": int(raw["orderId"])}
+                    "order_id": int(raw["orderId"]), "execution_price": raw["executionPrice"]}
         raise AssertionError(f"unexpected decode kind {kind}")
 
     monkeypatch.setattr(execution, "decode", decode)
@@ -334,4 +334,18 @@ def test_cold_replay_cannot_rebind_client_order_id(tmp_path):
     with pytest.raises(ValueError, match="client order binding"):
         c._replay_spilled(1, c._spill.record(1), wrong, [deal_row(1, 10)])
     assert c._venue_clients[1] == "C1"
+    c._spill.store.close()
+
+
+
+def test_late_cold_deal_ignores_unprojected_wire_metadata(tmp_path):
+    c = client(str(tmp_path), hot=1, batch=1)
+    admit(c, 1)
+    admit(c, 2)
+    original = deal_row(1, 10)
+    replay = dict(original, utcLastUpdateTimestamp=STAMP + 100)
+    c._load_evidence_snapshot({"orders": [order_row(1, cid="C1")], "deals": [replay]})
+    c._replay_spilled(1, c._spill.record(1), report(1), [replay])
+    assert c._deals[10] == original
+    assert 10 not in c._deals.hot
     c._spill.store.close()

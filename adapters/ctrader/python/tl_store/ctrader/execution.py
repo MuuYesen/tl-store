@@ -168,7 +168,7 @@ class CTraderExecutionClient(ExecutionClient):
             saved = cold(oid)
             if saved is None:
                 self._orders[oid] = raw
-            elif raw != saved["order"]:
+            elif raw != saved["order"] and decode("order", raw) != decode("order", saved["order"]):
                 raise ValueError("Broker snapshot conflicts with cold order")
         for raw in snapshot["deals"]:
             oid, did = integer(raw["orderId"]), integer(raw["dealId"])
@@ -178,8 +178,10 @@ class CTraderExecutionClient(ExecutionClient):
                     raise ValueError("Broker snapshot conflicts with cold deal binding")
                 self._deals[did] = raw
                 self._deals_by_order.hot.setdefault(oid, {})[did] = raw
-            elif saved["deals"].get(str(did)) != raw:
-                raise ValueError("Broker snapshot conflicts with cold deal")
+            else:
+                previous = saved["deals"].get(str(did))
+                if previous is None or (previous != raw and decode("deal", previous) != decode("deal", raw)):
+                    raise ValueError("Broker snapshot conflicts with cold deal")
         self._terminal_rows = {}
 
     async def _connect(self):
@@ -682,7 +684,7 @@ class CTraderExecutionClient(ExecutionClient):
                 raise RuntimeError(
                     "Late lifecycle change for spilled order requires reconciliation"
                 )
-            if raw != stored_deals[did]:
+            if raw != stored_deals[did] and deal != decode("deal", stored_deals[did]):
                 raise ValueError("Conflicting authoritative deal replay")
         terminal = report.order_status.name in ("REJECTED", "CANCELED", "EXPIRED", "FILLED")
         if record["terminal"] is not None and terminal and record["terminal"] != report.order_status.name:
