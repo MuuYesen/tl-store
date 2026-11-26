@@ -208,16 +208,22 @@ def test_new_process_reopens_spill_without_resetting_acknowledged_records():
         assert second._spilled_deals == saved_deals
 
 
-def test_corrupt_spill_alias_rejects_reopen_instead_of_silent_clear():
+@pytest.mark.parametrize("remove_alias", [False, True])
+def test_corrupt_spill_alias_rejects_reopen_instead_of_silent_clear(remove_alias):
     with tempfile.TemporaryDirectory() as directory:
-        c = client(directory)
-        admit(c, 1)
-        admit(c, 2)
+        c = client(directory, hot=1, batch=1)
+        for oid in (1, 2, 3):
+            admit(c, oid)
+        assert c._spill.order_for_deal(20) == 2
         path = c._spill.store.path
         c._spill.store.close()
         c._spill.store = None
         db = sqlite3.connect(path)
-        db.execute("UPDATE aliases SET key=? WHERE ns='deal' AND alias=?", ("1", "20"))
+        if remove_alias:
+            changed = db.execute("DELETE FROM aliases WHERE ns='deal' AND alias='20'")
+        else:
+            changed = db.execute("UPDATE aliases SET key='1' WHERE ns='deal' AND alias='20'")
+        assert changed.rowcount == 1
         db.commit()
         db.close()
         with pytest.raises(RuntimeError, match="reopen verification"):

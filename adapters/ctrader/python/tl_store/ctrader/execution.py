@@ -80,8 +80,6 @@ class CTraderExecutionClient(ExecutionClient):
 
     def _verify_spill_store(self, store):
         """Reject reopen when acknowledged records or aliases are not self-consistent."""
-        if store.count(ORDER) == 0:
-            return
         required = ("order", "deals", "filled")
         for key, record in store.items(ORDER):
             if type(record) is not dict:
@@ -96,13 +94,11 @@ class CTraderExecutionClient(ExecutionClient):
                     raise ValueError("spill filled deal absent from deals map")
             cid = record.get("cid")
             if cid:
-                owner = store.resolve(CID, cid)
-                if owner is not None and owner != key:
-                    raise ValueError("spill cid alias conflict")
+                if store.resolve(CID, cid) != key:
+                    raise ValueError("spill cid alias missing or conflicting")
             for did in record["deals"]:
-                owner = store.resolve(DEAL, did)
-                if owner is not None and owner != key:
-                    raise ValueError("spill deal alias conflict")
+                if store.resolve(DEAL, did) != key:
+                    raise ValueError("spill deal alias missing or conflicting")
         for alias, key in store.aliases(DEAL):
             record = store.get(ORDER, key)
             if record is None or str(alias) not in record.get("deals", {}):
