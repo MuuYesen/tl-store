@@ -1,4 +1,4 @@
-"""Offline MT5 assembly for the TradeLearn Store API 2 contract."""
+"""MT5 discovery, inert assembly and explicit Demo read-only qualification."""
 
 from dataclasses import dataclass
 import ipaddress
@@ -46,8 +46,11 @@ class MT5StoreConfig:
     node_config: LiveNodeConfig
     state_dir: Path
     strategy_config: StrategyConfig | None = None
+    allow_demo_read: bool = False
 
     def __post_init__(self):
+        if type(self.allow_demo_read) is not bool:
+            raise ValueError("MT5 Demo read qualification requires an explicit boolean")
         if not isinstance(self.market_data, MT5ReadOnlyConfig) or not isinstance(self.execution, MT5ExecutionConfig):
             raise TypeError("Separate MT5 market data and execution configurations required")
         market, execution = self.market_data.profile, self.execution.profile
@@ -81,7 +84,7 @@ class MT5StoreConfig:
 
 
 def build_adapter(config):
-    """Produce an inert API 2 binding for assembly and feed checks."""
+    """Produce an inert API 2 binding. Execution remains unqualified."""
     if not isinstance(config, MT5StoreConfig):
         raise TypeError("MT5StoreConfig required")
     profile = config.execution.profile
@@ -107,7 +110,8 @@ def build_adapter(config):
         strategy_config=config.strategy_config or StrategyConfig(
             strategy_id=StrategyId("MT5ICSECOND-001"), oms_type=OmsType.HEDGING),
         data_factories={"MT5": MT5DataClientFactory(config.market_data, AssetClass.CRYPTOCURRENCY,
-                                                  qualification_only=True)},
+                                                  qualification_only=not config.allow_demo_read,
+                                                  expected_currency=config.execution.currency)},
         exec_factories={"MT5": MT5ExecutionClientFactory(config.execution, qualification_only=True)},
         validate_feed=validate_feed, compile_feed=compile_feed,
     )

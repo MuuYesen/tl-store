@@ -64,7 +64,8 @@ def test_vendor_rejects_incomplete_or_unreviewed_files(tmp_path, fault):
 def test_approved_component_source_scope_excludes_tests_history_and_old_alias():
     files = pack.component_source(ROOT)
     assert "adapters/ctrader/python/tl_store/ctrader/account_values.py" in files
-    assert len(files) == 485
+    assert "adapters/ctrader/python/tl_store/mt5/store.py" in files
+    assert len(files) == 494
     assert "adapters/ctrader/native/src/lib.rs" in files
     assert all(".git/" not in n and not n.startswith(".github/") for n in files)
     assert not any("/tests/" in n or "lq_adapter_ctrader" in n for n in files)
@@ -74,8 +75,8 @@ def test_recipient_source_manifest_rejects_missing_or_modified_source(tmp_path):
     directory, lock = vendor(tmp_path)
     source = pack.component_source(ROOT)
     source["adapters/ctrader/native/Cargo.lock"] = lock
-    members = pack.corresponding_source("tl_store-0.2.1a8.dist-info", source, directory)
-    assert pack.verify_corresponding_source(members)["source_files"] == 485
+    members = pack.corresponding_source(pack.DIST_INFO, source, directory)
+    assert pack.verify_corresponding_source(members)["source_files"] == 494
     key = next(n for n in members if n.endswith("/native/src/lib.rs"))
     members[key] += b"\nmodified"
     with pytest.raises(ValueError, match="source digest"):
@@ -133,13 +134,13 @@ def test_recipient_extracts_approved_source_and_executable_vendor_without_git(tm
     (directory / "fixture-1.0.0/lib.rs").chmod(0o755)
     source = pack.component_source(ROOT)
     source["adapters/ctrader/native/Cargo.lock"] = lock
-    members = pack.corresponding_source("tl_store-0.2.1a8.dist-info", source, directory)
+    members = pack.corresponding_source(pack.DIST_INFO, source, directory)
     wheel = tmp_path / "recipient.whl"
     with ZipFile(wheel, "w") as archive:
         for name, body in members.items():
             archive.writestr(name, body)
     output = tmp_path / "extracted"
-    assert pack.extract_source(wheel, output)["source_files"] == 485
+    assert pack.extract_source(wheel, output)["source_files"] == 494
     assert not (output / ".git").exists()
     assert (output / "adapters/ctrader/native/src/lib.rs").read_bytes() == source[
         "adapters/ctrader/native/src/lib.rs"
@@ -157,3 +158,14 @@ def test_archive_paths_are_portable_and_cannot_escape_source_root(windows):
     root=path('C:/source' if windows else '/source')
     assert pack.archive_name(root/'nested'/'source.rs',root)=='nested/source.rs'
     with pytest.raises(ValueError):pack.archive_name(root/'..'/'outside.rs',root)
+
+
+def test_release_metadata_requires_exact_ctrader_and_mt5_discovery(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "tools"))
+    import check_release
+
+    expected = "[tradelearn.store_adapters]\nctrader = tl_store.ctrader:build_adapter\nmt5 = tl_store.mt5:build_adapter\n"
+    check_release.check_entry_points(expected)
+    for invalid in (expected.split("mt5 =")[0], expected.replace("tl_store.mt5:", "tl_store.ctrader:")):
+        with pytest.raises(ValueError, match="discovery differs"):
+            check_release.check_entry_points(invalid)

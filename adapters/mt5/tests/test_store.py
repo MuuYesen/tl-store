@@ -1,4 +1,7 @@
 import asyncio
+from importlib.metadata import entry_points
+import json
+import sys
 from dataclasses import replace
 from pathlib import Path
 import tomllib
@@ -88,14 +91,14 @@ def test_qualification_store_cannot_open_gateway_or_create_intent_state(tmp_path
                 await client._connect()
 
     asyncio.run(check())
-    assert not list(tmp_path.iterdir())
+    assert not (tmp_path / 'state').exists()
 
 
-def test_existing_public_entrypoint_stays_ctrader_only():
+def test_manifest_declares_both_entrypoints():
     pyproject = Path(__file__).resolve().parents[3] / "pyproject.toml"
     with pyproject.open("rb") as manifest:
         entries = tomllib.load(manifest)["project"]["entry-points"]["tradelearn.store_adapters"]
-    assert entries == {"ctrader": "tl_store.ctrader:build_adapter"}
+    assert entries == {"ctrader": "tl_store.ctrader:build_adapter", "mt5": "tl_store.mt5:build_adapter"}
 
 
 def test_installed_tradelearn_api2_wires_exact_candidate_feed(tmp_path, monkeypatch):
@@ -105,15 +108,17 @@ def test_installed_tradelearn_api2_wires_exact_candidate_feed(tmp_path, monkeypa
 
     assert NautilusStore._tradelearn_store_adapter_api == 2
     assert NautilusStore._tradelearn_store_interface == 1
-    resolve = _adapters.resolve
-
-    def resolve_candidate(name):
-        if name == "mt5":
-            return build_adapter
-        return resolve(name)
-
-    # Keep the installed entry point unchanged. This proves assembly using its public interface.
-    monkeypatch.setattr(_adapters, "resolve", resolve_candidate)
+    if not entry_points(group="tradelearn.store_adapters", name="mt5"):
+        # Source-only check supplies real package metadata without replacing the resolver.
+        metadata = tmp_path / "fake-install" / "tl_store-0.2.1a9.dist-info"
+        metadata.mkdir(parents=True)
+        manifest = Path(__file__).resolve().parents[3] / "pyproject.toml"
+        value = tomllib.loads(manifest.read_text())["project"]["entry-points"]["tradelearn.store_adapters"]["mt5"]
+        (metadata / "entry_points.txt").write_text(f"[tradelearn.store_adapters]\nmt5 = {value}\n")
+        monkeypatch.syspath_prepend(str(metadata.parent))
+    monkeypatch.delitem(_adapters._factories, "mt5", raising=False)
+    found, = entry_points(group="tradelearn.store_adapters", name="mt5")
+    assert found.load().__module__ == "tl_store.mt5"
     store = NautilusStore(MT5StoreConfig(**configure(tmp_path)), adapter="mt5")
     engine = bt.Cerebro()
     engine.setbroker(store.getbroker())
@@ -121,4 +126,79 @@ def test_installed_tradelearn_api2_wires_exact_candidate_feed(tmp_path, monkeypa
     engine.adddata(feed)
     assert str(feed.bar_type) == "BTCUSD.MT5-1-SECOND-MID-INTERNAL"
     assert store.account_id == "MT5-53092700"
-    assert not list(tmp_path.iterdir())
+    assert not (tmp_path / 'state').exists()
+
+
+def test_entrypoint_can_be_discovered_without_optional_websocket_dependency():
+    import os
+    import subprocess
+
+    env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[2] / "ctrader/python")}
+    result = subprocess.run(
+        [sys.executable, "-S", "-c", "from tl_store.mt5 import build_adapter; import sys; assert callable(build_adapter); assert 'websockets' not in sys.modules"],
+        env=env, text=True, capture_output=True, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("mismatch", [None, "role", "account", "server", "live", "currency"])
+def test_explicit_demo_qualification_only_opens_bound_readonly_channel(tmp_path, monkeypatch, mismatch):
+    from websockets.asyncio.server import serve
+    from tl_store.mt5.market_data import MT5DataClient
+
+    published = []
+    # Bind the standalone factory hook to this test loop without activating the Store's
+    # execution client. The official Node itself was already exercised by LiveNode.build.
+    monkeypatch.setattr(MT5DataClient, "create_task", lambda self, coro, name: asyncio.create_task(coro, name=name))
+    monkeypatch.setattr(MT5DataClient, "_handle_instrument", lambda self, instrument: published.append(instrument.id))
+    requests = []
+    info = dict(name="BTCUSD", digits=2, trade_tick_size=0.01, trade_contract_size=1, volume_min=.01,
+                volume_max=20, volume_step=.01, currency_base="BTC", currency_profit="USD")
+
+    async def gateway(ws):
+        assert ws.request.headers["Authorization"] == "Bearer unrelated-read-only-bearer"
+        async for message in ws:
+            req = json.loads(message)
+            op = req["op"]
+            requests.append(op)
+            expected_account = 53092701 if mismatch == "account" else 53092700
+            expected_server = "ICMarketsSC-Live" if mismatch == "server" else "ICMarketsSC-Demo"
+            result = {
+                "hello": dict(connected=True, protocol_version=1, session="fake", read_only=mismatch != "role",
+                              account_login=expected_account, account_server=expected_server),
+                "account": dict(login=expected_account, server=expected_server, trade_mode=2 if mismatch == "live" else 0,
+                                currency="EUR" if mismatch == "currency" else "USD"),
+                "symbols": [info],
+            }[op]
+            await ws.send(json.dumps(dict(id=req["id"], ok=True, data=result)))
+
+    async def run():
+        async with serve(gateway, "127.0.0.1", 0) as server:
+            options = configure(tmp_path)
+            port = server.sockets[0].getsockname()[1]
+            original = options["market_data"]
+            options["market_data"] = replace(original, profile=replace(original.profile, endpoint=f"ws://127.0.0.1:{port}"))
+            assembly = build_adapter(MT5StoreConfig(**options, allow_demo_read=True))
+            data = assembly["data_factories"]["MT5"].create(
+                name="MT5", config=DataClientConfig(), cache=Cache(), clock=Clock.new_test())
+            execution = assembly["exec_factories"]["MT5"].create(
+                name="MT5", config=ExecutionClientConfig(), cache=Cache(), clock=Clock.new_test(),
+                trader_id=m.TraderId("IC-MT5-001"))
+            with pytest.raises(MT5GatewayError, match="QUALIFICATION_ONLY"):
+                await execution._connect()
+            if mismatch:
+                with pytest.raises(MT5GatewayError, match="ACCOUNT_MISMATCH|ROLE_MISMATCH"):
+                    await data._connect()
+            else:
+                await data._connect()
+                await data._disconnect()
+
+    asyncio.run(run())
+    assert [str(value) for value in published] == ([] if mismatch else ["BTCUSD.MT5"])
+    expected_ops = {
+        None: ["hello", "account", "symbols"], "role": ["hello"],
+        "account": ["hello"], "server": ["hello"], "live": ["hello", "account"],
+        "currency": ["hello", "account", "symbols"],
+    }[mismatch]
+    assert requests == expected_ops
+    assert not (tmp_path / "state").exists()

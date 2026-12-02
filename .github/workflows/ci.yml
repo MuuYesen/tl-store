@@ -88,10 +88,11 @@ jobs:
         id: runtime
         if: matrix.runtime
         run: |
-          python -m pip install 'pytest>=9,<10' 'nautilus_trader==2.0.0rc7'
-          python -m pip install --no-deps --no-index --find-links dist 'tl-store==0.2.1a8'
+          python -m pip install 'pytest>=9,<10' 'nautilus_trader==2.0.0rc7' 'websockets>=15,<16'
+          python -m pip install --no-deps --no-index dist/*.whl
           python -m pip check
-          python -m pytest -q adapters/ctrader/tests --ignore=adapters/ctrader/tests/test_store.py
+          python -m pytest -q adapters/ctrader/tests adapters/mt5/tests --ignore=adapters/ctrader/tests/test_store.py
+          python -c "from importlib.metadata import entry_points; assert callable(entry_points(group='tradelearn.store_adapters', name='mt5')[0].load())"
           cargo test --offline --locked --manifest-path adapters/ctrader/native/Cargo.toml --lib clock::qpc_tests
           cargo test --offline --locked --manifest-path adapters/ctrader/native/Cargo.toml --lib readonly_
           cargo test --offline --locked --manifest-path adapters/ctrader/native/Cargo.toml --lib one_owner_lock_survives_state_rename_and_follower_never_refreshes

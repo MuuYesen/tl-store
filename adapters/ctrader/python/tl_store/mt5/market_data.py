@@ -99,10 +99,11 @@ class MT5QuoteProjector:
 
 
 class MT5DataClient(MarketDataClient):
-    def __init__(self, *, options, asset_class, qualification_only=False, **kwargs):
+    def __init__(self, *, options, asset_class, qualification_only=False, expected_currency=None, **kwargs):
         super().__init__(**kwargs)
         self._mt5_options = options
         self._qualification_only = qualification_only
+        self._expected_currency = expected_currency
         self._mt5_asset_class = asset_class
         self._mt5_source = None
         self._mt5_projector = None
@@ -119,6 +120,8 @@ class MT5DataClient(MarketDataClient):
         self._mt5_source = source
         self._mt5_projector = MT5QuoteProjector()
         try:
+            if self._expected_currency is not None and source.gateway.account.get("currency") != self._expected_currency:
+                raise MT5GatewayError("ACCOUNT_MISMATCH", "MT5 account currency differs from the qualification profile")
             self._mt5_contracts = {
                 name: MT5Contract.from_symbol(source.instrument(name), self._mt5_asset_class, self.clock.timestamp_ns())
                 for name in self._mt5_options.profile.symbols
@@ -176,14 +179,15 @@ class MT5DataClient(MarketDataClient):
 
 
 class MT5DataClientFactory(DataClientFactory):
-    def __init__(self, options, asset_class, *, qualification_only=False):
+    def __init__(self, options, asset_class, *, qualification_only=False, expected_currency=None):
         if not isinstance(options, MT5ReadOnlyConfig):
             raise TypeError("MT5ReadOnlyConfig required")
         self.options = options
         self.asset_class = asset_class
         self.qualification_only = qualification_only
+        self.expected_currency = expected_currency
 
     def create(self, *, name, config, cache, clock):
         return MT5DataClient(name=name, config=config, cache=cache, clock=clock, venue=Venue("MT5"),
                              options=self.options, asset_class=self.asset_class,
-                             qualification_only=self.qualification_only)
+                             qualification_only=self.qualification_only, expected_currency=self.expected_currency)

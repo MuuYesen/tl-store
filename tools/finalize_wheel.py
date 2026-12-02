@@ -25,9 +25,12 @@ def normalize(value):
 
 
 ROOT = Path(__file__).resolve().parents[1]
-KIT = "tl_store-0.2.1a8.dist-info/corresponding-source/"
+VERSION = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["version"]
+DIST_INFO = f"tl_store-{VERSION}.dist-info"
+KIT = DIST_INFO + "/corresponding-source/"
+SOURCE_FILE_COUNT = 494
 CONFIG = b'[source.crates-io]\nreplace-with = "vendored-sources"\n[source.vendored-sources]\ndirectory = "vendor"\n'
-REBUILD = b"""Recipient source for tl-store 0.2.1a8; private Git access is unnecessary.
+REBUILD = b"""Recipient source for tl-store @VERSION@; private Git access is unnecessary.
 Use matching CPython3.13 or3.14, Rust1.97.0, maturin1.13.1 and the ordinary platform compiler.
 From an unpacked wheel, run this supplied script:
   python tools/finalize_wheel.py --extract-corresponding-source /path/to/wheel --destination /new/source
@@ -36,7 +39,7 @@ Then cd /new/source and build without any registry/network access:
 All locked crate sources, original notices and checksums accompany this copy.
 Vendor contains the locked dev/target superset, not a claim all crates link on every OS.
 This recipient material does not include private Git history, CI or business configuration.
-"""
+""".replace(b"@VERSION@", VERSION.encode("ascii"))
 
 
 def digest(data):
@@ -147,7 +150,7 @@ def corresponding_source(dist_info, source, vendor):
     manifest = {
         "schema": 1,
         "project": "tl-store",
-        "version": "0.2.1a8",
+        "version": VERSION,
         "files": {n: digest(b) for n, b in source.items()},
         "vendor_sha256": digest(body),
         "locked_packages": packages,
@@ -165,12 +168,11 @@ def verify_corresponding_source(members, root=None):
     if (manifest.get("schema"), manifest.get("project"), manifest.get("version")) != (
         1,
         "tl-store",
-        "0.2.1a8",
+        VERSION,
     ):
         raise ValueError("recipient source identity differs")
     sources = manifest["files"]
-    # a8 adds the qualified default account-values source to the a7 closure.
-    if len(sources) != 485:
+    if len(sources) != SOURCE_FILE_COUNT:
         raise ValueError("recipient component source closure differs")
     expected = {KIT + n for n in sources} | {
         KIT + n
