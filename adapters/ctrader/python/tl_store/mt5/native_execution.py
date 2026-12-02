@@ -120,6 +120,8 @@ class MT5ExecutionClient(ExecutionClient):
         end_seconds = (end + 999_999_999) // 1_000_000_000
         async with self.transport._lock, asyncio.timeout(self.options.timeout):
             snapshot = await self._reconciler.snapshot({"start": start_seconds, "end": end_seconds})
+            if self.options.recover_owned_position and any(order.client_order_id is None for order in snapshot.orders):
+                raise MT5GatewayError("UNPROVEN_ORDER", "Strategy recovery requires journal-bound order history")
         return snapshot, start
 
     async def _generate_mass_status(self, lookback_mins):
