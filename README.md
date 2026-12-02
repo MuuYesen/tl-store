@@ -70,7 +70,7 @@ from tl_store import ctrader
 启动与重连候选按券商订单、成交、稳定持仓标识对账。使用独立查询补齐窗口边界的开仓或平仓成交，核对活动委托和持仓在读取期间保持一致。
 适配器确认成交时会保存券商原始时间和 UTC 结果，重连按原订单或成交票号读回。缺失有效时钟证据或存在未决意图时停止启动。
 未发布的源码候选 `0.2.1a9` 声明 `tradelearn.store_adapters` 中的 `mt5 = tl_store.mt5:build_adapter`。发现入口不会读凭据、打开网络或启用交易。使用配置装配前须安装 MT5 可选依赖 `tl-store[mt5]`；cTrader 的 API 和安装路径继续沿用。
-`MT5StoreConfig.allow_demo_read` 默认为 `False`，两个客户端均保持离线。显式设为 `True` 后，仅允许行情工厂对所登记 Demo 网关做只读资格连接，并核验网关角色、服务器、原生账号、Demo 模式、品种和账户币种。执行工厂仍拒绝连接，完整交易节点及真实 Demo 验收仍待完成。
+`MT5StoreConfig.allow_demo_read` 默认为 `False`，两个客户端均保持离线。显式设为 `True` 后，仅允许行情工厂对所登记 Demo 网关做只读资格连接，并核验网关角色、服务器、原生账号、Demo 模式、品种和账户币种。独立开关 `allow_demo_execution` 默认为 `False`。同时显式启用两个开关时，交易节点通过执行网关核验 Demo 账户、对冲模式、时钟、持仓、挂单及意图日志，再接受市价 IOC/FOK 委托。真实 Demo 验收仍待完成。
 
 ```sh
 python -m pip install '.[test]'

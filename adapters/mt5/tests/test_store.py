@@ -231,3 +231,36 @@ def test_private_demo_read_config_has_no_inline_or_wider_network_credentials(tmp
     token.chmod(0o644)
     with pytest.raises(ValueError, match="bounded private"):
         load(plan)
+
+
+@pytest.mark.parametrize("read, execution", [(False, True), (True, 1), (True, "false")])
+def test_execution_requires_explicit_demo_data_and_boolean(tmp_path, read, execution):
+    with pytest.raises(ValueError, match="Demo execution"):
+        MT5StoreConfig(**configure(tmp_path), allow_demo_read=read, allow_demo_execution=execution)
+
+
+def test_store_demo_execution_uses_native_submit_and_reconciliation(tmp_path):
+    from test_execution import run_case
+    from test_native_execution import buy, observe_native_outputs
+    from nautilus_trader.common import OrderFactory
+
+    async def scenario(execution, calls):
+        options = configure(tmp_path)
+        options.update(execution=execution, state_dir=tmp_path)
+        assembly = build_adapter(MT5StoreConfig(**options, allow_demo_read=True, allow_demo_execution=True))
+        factory = assembly["exec_factories"]["MT5"]
+        trader = m.TraderId("IC-MT5-001")
+        clock = Clock.new_test()
+        client = factory.create(name="MT5", config=ExecutionClientConfig(), cache=Cache(),
+                                clock=clock, trader_id=trader)
+        events = observe_native_outputs(client)
+        try:
+            await client._connect()
+            orders = OrderFactory(trader, m.StrategyId("IC-MT5-001"), clock)
+            await client._submit_order(buy(orders, "C01"))
+            assert events[-1][0] == "generate_order_filled"
+            assert sum(op == "send" for op, _ in calls) == 1
+        finally:
+            await client._disconnect()
+
+    run_case(tmp_path, scenario, clock_facts=True)

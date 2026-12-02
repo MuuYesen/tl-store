@@ -1,4 +1,4 @@
-"""MT5 discovery, inert assembly and explicit Demo read-only qualification."""
+"""MT5 discovery, inert assembly and independently configured Demo clients."""
 
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,10 +23,15 @@ class MT5StoreConfig:
     state_dir: Path
     strategy_config: StrategyConfig | None = None
     allow_demo_read: bool = False
+    allow_demo_execution: bool = False
 
     def __post_init__(self):
         if type(self.allow_demo_read) is not bool:
             raise ValueError("MT5 Demo read qualification requires an explicit boolean")
+        if type(self.allow_demo_execution) is not bool:
+            raise ValueError("MT5 Demo execution requires an explicit boolean")
+        if self.allow_demo_execution and not self.allow_demo_read:
+            raise ValueError("MT5 Demo execution requires the authenticated market data client")
         if not isinstance(self.market_data, MT5ReadOnlyConfig) or not isinstance(self.execution, MT5ExecutionConfig):
             raise TypeError("Separate MT5 market data and execution configurations required")
         market, execution = self.market_data.profile, self.execution.profile
@@ -60,7 +65,7 @@ class MT5StoreConfig:
 
 
 def build_adapter(config):
-    """Produce an inert API 2 binding. Execution remains unqualified."""
+    """Assemble the API 2 binding without opening either gateway connection."""
     if not isinstance(config, MT5StoreConfig):
         raise TypeError("MT5StoreConfig required")
     profile = config.execution.profile
@@ -88,6 +93,8 @@ def build_adapter(config):
         data_factories={"MT5": MT5DataClientFactory(config.market_data, AssetClass.CRYPTOCURRENCY,
                                                   qualification_only=not config.allow_demo_read,
                                                   expected_currency=config.execution.currency)},
-        exec_factories={"MT5": MT5ExecutionClientFactory(config.execution, qualification_only=True)},
+        exec_factories={"MT5": MT5ExecutionClientFactory(
+            config.execution, qualification_only=not config.allow_demo_execution,
+        )},
         validate_feed=validate_feed, compile_feed=compile_feed,
     )
