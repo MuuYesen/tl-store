@@ -1,0 +1,200 @@
+import asyncio
+import json
+from decimal import Decimal
+
+import pytest
+from websockets.asyncio.server import serve
+
+from test_gateway import PROFILE, TOKEN
+from tl_store.mt5.execution import MT5ExecutionConfig, MT5MarketExecution
+from tl_store.mt5.gateway import GatewayProfile, MT5GatewayError
+
+
+CONTRACT = dict(name="BTCUSD", digits=2, trade_tick_size="0.01", trade_contract_size="1",
+                volume_step="0.01", volume_min="0.01", volume_max="10",
+                currency_base="BTC", currency_profit="USD", trade_calc_mode=2,
+                filling_mode=2, trade_exemode=2, order_mode=1)
+ORDER = dict(ticket=77, symbol="BTCUSD", type=0, state=4, volume_initial="0.02",
+             volume_current="0", time_done_msc=1001, position_id=999, magic=123)
+DEAL = dict(ticket=78, order=77, symbol="BTCUSD", type=0, entry=0, position_id=999, magic=123,
+            volume="0.02", price="61000.00", commission="-0.10", fee="0", time_msc=1001)
+
+
+def run_case(tmp_path, scenario, *, positions=(), replies=None, margin=2, gap_after_send=False, emit_quotes=False):
+    replies = replies or {}
+    calls = []
+
+    async def handler(socket):
+        async for raw in socket:
+            req = json.loads(raw)
+            op, params = req["op"], req["params"]
+            calls.append((op, params))
+            data = {
+                "hello": dict(connected=True, account_login=PROFILE.login, account_server=PROFILE.server,
+                              protocol_version=1, session="gateway-1", read_only=False, trade_allowed=True),
+                "account": dict(login=PROFILE.login, server=PROFILE.server, trade_mode=0,
+                                margin_mode=margin, currency="USD", trade_allowed=True),
+                "symbols": [CONTRACT],
+                "subscribe": dict(symbols=["BTCUSD"], execution=True, active_ea_symbols=["BTCUSD"]),
+                "orders": [],
+                "send": dict(retcode=10009, order=77, deal=78),
+                "history_orders": [ORDER],
+                "deals": [DEAL],
+            }.get(op)
+            if op == "positions":
+                data = list(positions) if params else []
+            if op in replies:
+                data = replies[op]
+            if op == "send" and gap_after_send:
+                await socket.send(json.dumps({"event": "gap", "symbol": "BTCUSD"}))
+            if data is None:
+                await socket.wait_closed()
+            else:
+                await socket.send(json.dumps({"id": req["id"], "ok": True, "data": data}))
+            if op == "positions" and not params and emit_quotes:
+                for tick in range(1100):
+                    await socket.send(json.dumps({"event": "quote", "symbol": "BTCUSD", "seq": tick}))
+                    if tick % 100 == 0:
+                        await asyncio.sleep(.002)
+
+    async def main():
+        async with serve(handler, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            profile = GatewayProfile(f"ws://127.0.0.1:{port}", PROFILE.login, PROFILE.server,
+                                     PROFILE.demo, PROFILE.symbols)
+            config = MT5ExecutionConfig(profile, TOKEN, 2, 123, "USD", tmp_path/"intent.sqlite",
+                                        timeout=.3, confirmation_timeout=.16)
+            await scenario(config, calls)
+
+    asyncio.run(main())
+
+
+def test_market_open_has_exact_native_facts(tmp_path):
+    async def scenario(config, calls):
+        async with MT5MarketExecution(config) as execution:
+            result = await execution.submit("BTCUSD", "BUY", Decimal("0.02"), "IOC", "C01")
+            send = next(params for op, params in calls if op == "send")
+            assert send == {"request_key": "mt5:53092700:123:C01",
+                            "request": dict(action=1, symbol="BTCUSD", type=0, volume="0.02",
+                                            type_filling=1, type_time=0, magic=123, deviation=0, comment="C01")}
+            assert result.status == "FILLED"
+            assert result.order_id == 77
+            assert result.fills[0].quantity == Decimal("0.02")
+            assert result.fills[0].trade_id == 78
+    run_case(tmp_path, scenario)
+
+
+def test_close_uses_current_ticket_and_refuses_foreign_or_oversize_orders(tmp_path):
+    positions = [dict(identifier=999, ticket=4321, symbol="BTCUSD", type=0,
+                      volume="0.02", magic=123),
+                 dict(identifier=1000, ticket=4322, symbol="BTCUSD", type=0,
+                      volume="1", magic=888)]
+    async def scenario(config, calls):
+        async with MT5MarketExecution(config) as execution:
+            with pytest.raises(ValueError, match="quantity"):
+                await execution.submit("BTCUSD", "SELL", Decimal("0.03"), "IOC", "C02", position_id=999)
+            with pytest.raises(ValueError, match="ownership"):
+                await execution.submit("BTCUSD", "SELL", Decimal("0.02"), "IOC", "C03", position_id=1000)
+            assert not any(op == "send" for op, _ in calls)
+            result = await execution.submit("BTCUSD", "SELL", Decimal("0.02"), "IOC", "C04", position_id=999)
+            assert result.fills[0].position_id == 999
+            send = next(params for op, params in calls if op == "send")
+            assert send["request"]["position"] == 4321
+            assert send["request"]["type"] == 1
+    run_case(tmp_path, scenario, positions=positions,
+             replies={"history_orders": [dict(ORDER, type=1)], "deals": [dict(DEAL, type=1, entry=1)]})
+
+
+@pytest.mark.parametrize("replies", [{"send": None}, {"deals": []}, {"send": {"retcode": 10012}}])
+def test_ambiguous_submission_blocks_replay_and_fresh_ids_after_restart(tmp_path, replies):
+    async def scenario(config, calls):
+        async with MT5MarketExecution(config) as execution:
+            with pytest.raises(MT5GatewayError, match="OUTCOME_UNKNOWN"):
+                await execution.submit("BTCUSD", "BUY", Decimal("0.02"), "IOC", "C01")
+            with pytest.raises(MT5GatewayError, match="OUTCOME_UNKNOWN"):
+                await execution.submit("BTCUSD", "BUY", Decimal("0.02"), "IOC", "C01")
+        with pytest.raises(MT5GatewayError, match="OUTCOME_UNKNOWN"):
+            async with MT5MarketExecution(config):
+                pytest.fail("unknown intent must prevent reconnect from arming execution")
+        assert sum(op == "send" for op, _ in calls) == 1
+    run_case(tmp_path, scenario, replies=replies)
+
+
+def test_wrong_margin_mode_never_arms_execution(tmp_path):
+    async def scenario(config, calls):
+        with pytest.raises(MT5GatewayError, match="ACCOUNT_MISMATCH"):
+            async with MT5MarketExecution(config):
+                pytest.fail("incorrect margin mode became active")
+        assert not any(op in {"send", "subscribe"} for op, _ in calls)
+    run_case(tmp_path, scenario, margin=0)
+
+
+def test_terminal_ioc_partial_facts_preserve_execution_then_cancellation(tmp_path):
+    partial = dict(ORDER, state=2, volume_current="0.01")
+    deal = dict(DEAL, volume="0.01")
+
+    async def scenario(config, _calls):
+        async with MT5MarketExecution(config) as execution:
+            result = await execution.submit("BTCUSD", "BUY", Decimal("0.02"), "IOC", "C01")
+            assert result.status == "CANCELED"
+            assert result.fills[0].quantity == Decimal("0.01")
+            with pytest.raises(ValueError, match="Duplicate"):
+                await execution.submit("BTCUSD", "BUY", Decimal("0.02"), "IOC", "C01")
+    run_case(tmp_path, scenario, replies={"history_orders": [partial], "deals": [deal]})
+
+
+def test_duplicate_after_restart_never_reaches_broker(tmp_path):
+    async def scenario(config, calls):
+        async with MT5MarketExecution(config) as execution:
+            await execution.submit("BTCUSD", "BUY", Decimal("0.02"), "IOC", "C01")
+        async with MT5MarketExecution(config) as execution:
+            with pytest.raises(ValueError, match="Duplicate"):
+                await execution.submit("BTCUSD", "BUY", Decimal("0.02"), "IOC", "C01")
+        assert sum(op == "send" for op, _ in calls) == 1
+    run_case(tmp_path, scenario)
+
+
+def test_active_mt5_positions_prevent_auto_arming(tmp_path):
+    async def scenario(config, calls):
+        with pytest.raises(MT5GatewayError, match="NOT_FLAT"):
+            async with MT5MarketExecution(config):
+                pytest.fail("execution became active with an existing position")
+        assert not any(op == "send" for op, _ in calls)
+    run_case(tmp_path, scenario, replies={"positions": [{"ticket": 9}]})
+
+
+def test_stream_gap_during_send_never_publishes_a_terminal_outcome(tmp_path):
+    async def scenario(config, calls):
+        async with MT5MarketExecution(config) as execution:
+            with pytest.raises(MT5GatewayError, match="OUTCOME_UNKNOWN"):
+                await execution.submit("BTCUSD", "BUY", Decimal("0.02"), "IOC", "C01")
+        with pytest.raises(MT5GatewayError, match="OUTCOME_UNKNOWN"):
+            async with MT5MarketExecution(config):
+                pytest.fail("gap must leave the ambiguous trade latched")
+        assert sum(op == "send" for op, _ in calls) == 1
+    run_case(tmp_path, scenario, gap_after_send=True)
+
+
+def test_local_submission_receipt_follows_durable_reservation_and_precedes_wire_send(tmp_path):
+    async def scenario(config, calls):
+        import sqlite3
+
+        def on_submitted():
+            assert not any(op == "send" for op, _ in calls)
+            with sqlite3.connect(config.intent_path) as db:
+                assert db.execute("SELECT pending FROM market_intents").fetchall() == [(1,)]
+
+        async with MT5MarketExecution(config) as execution:
+            result = await execution.submit("BTCUSD", "BUY", Decimal("0.02"), "IOC", "C01",
+                                            on_submitted=on_submitted)
+            assert result.status == "FILLED"
+    run_case(tmp_path, scenario)
+
+
+def test_execution_drains_sustained_quote_notifications(tmp_path):
+    async def scenario(config, _calls):
+        async with MT5MarketExecution(config) as execution:
+            await asyncio.sleep(.12)
+            result = await execution.submit("BTCUSD", "BUY", Decimal("0.02"), "IOC", "C01")
+            assert result.status == "FILLED"
+    run_case(tmp_path, scenario, emit_quotes=True)

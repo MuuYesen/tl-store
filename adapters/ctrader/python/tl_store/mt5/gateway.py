@@ -159,6 +159,8 @@ class MT5Gateway:
                     if future is not None and not future.done():
                         future.set_result(message)
                 elif message.get("event") in {"quote", "gap", "transaction"}:
+                    if message["event"] == "gap" and not self.readonly:
+                        break  # An execution session that missed broker facts is no longer armed.
                     if (message.get("event") != "transaction"
                             and message.get("symbol") not in self.profile.symbols):
                         break

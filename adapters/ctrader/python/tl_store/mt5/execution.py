@@ -1,0 +1,301 @@
+"""Exact MT5 market submission and broker-confirmed trade facts."""
+
+import asyncio
+from dataclasses import dataclass, field
+from decimal import Decimal
+from pathlib import Path
+import re
+import sqlite3
+
+from nautilus_trader.model import AssetClass
+
+from .gateway import GatewayProfile, MT5Gateway, MT5GatewayError
+from .market_data import MT5Contract, number
+
+
+# MT5 market orders must explicitly request a native wire filling policy.
+FILLINGS = {"FOK": (1, 0), "IOC": (2, 1)}
+SIDES = {"BUY": 0, "SELL": 1}
+TERMINAL_STATES = {2: "CANCELED", 4: "FILLED", 5: "REJECTED", 6: "EXPIRED"}
+# An unavailable, ambiguous or unfamiliar broker response is an unknown outcome.
+DEFINITIVE_REFUSALS = frozenset({10004, 10006, 10013, 10014, 10015, 10016, 10017,
+                                 10018, 10019, 10020, 10021, 10026, 10027, 10030})
+ACKNOWLEDGED = frozenset({10008, 10009, 10010})
+
+
+@dataclass(frozen=True)
+class MT5ExecutionConfig:
+    profile: GatewayProfile
+    token: str = field(repr=False)
+    margin_mode: int
+    magic: int
+    currency: str
+    intent_path: Path
+    timeout: float = 10
+    confirmation_timeout: float = 5
+    deviation: int = 0
+
+    def __post_init__(self):
+        if not isinstance(self.profile, GatewayProfile) or not self.profile.demo:
+            raise ValueError("MT5 market execution requires an explicit demo account")
+        if type(self.margin_mode) is not int or self.margin_mode != 2:
+            raise ValueError("MT5 market execution requires a hedging account")
+        if type(self.magic) is not int or not 0 < self.magic < 2**63:
+            raise ValueError("MT5 requires a positive strategy magic")
+        if not isinstance(self.currency, str) or not re.fullmatch("[A-Z]{3}", self.currency):
+            raise ValueError("MT5 execution requires the recorded account currency")
+        if not isinstance(self.intent_path, Path) or not self.intent_path.is_absolute():
+            raise ValueError("MT5 execution requires an absolute persistent intent path")
+        if not 0 < self.confirmation_timeout <= 30 or type(self.deviation) is not int or not 0 <= self.deviation <= 100:
+            raise ValueError("Invalid MT5 execution bounds")
+
+
+@dataclass(frozen=True)
+class MT5Fill:
+    trade_id: int
+    position_id: int
+    quantity: Decimal
+    price: Decimal
+    commission: Decimal
+    time_ns: int
+
+
+@dataclass(frozen=True)
+class MT5MarketOutcome:
+    status: str
+    order_id: int | None
+    time_ns: int | None
+    fills: tuple[MT5Fill, ...] = ()
+    retcode: int | None = None
+
+
+def positive_id(value):
+    if type(value) is not int or not 0 < value < 2**63:
+        raise ValueError("Invalid authoritative MT5 identifier")
+    return value
+
+
+def timestamp(value):
+    if type(value) is not int or not 0 < value < 2**64 // 1_000_000:
+        raise ValueError("Invalid authoritative MT5 millisecond timestamp")
+    return value * 1_000_000
+
+
+class MT5MarketExecution:
+    """Serialize exact market intents. Any unresolved intent latches across restarts."""
+
+    def __init__(self, config):
+        self.config = config
+        self.gateway = MT5Gateway(config.profile, config.token, readonly=False, timeout=config.timeout)
+        self._scope = f"{config.profile.server}:{config.profile.login}"
+        self._db = None
+        self._lock = asyncio.Lock()
+        self._contracts = {}
+        self._events = None
+
+    async def __aenter__(self):
+        path = self.config.intent_path
+        path.parent.mkdir(mode=0o700, exist_ok=True, parents=True)
+        self._db = sqlite3.connect(path, timeout=1, isolation_level=None)
+        try:
+            self._db.execute("PRAGMA journal_mode = WAL")
+            self._db.execute("PRAGMA synchronous = FULL")
+            self._db.execute(
+                "CREATE TABLE IF NOT EXISTS market_intents ("
+                "scope TEXT NOT NULL, intent TEXT NOT NULL, pending INTEGER NOT NULL, "
+                "PRIMARY KEY (scope, intent))"
+            )
+            self._db.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS one_unresolved_market_intent "
+                "ON market_intents (scope) WHERE pending = 1"
+            )
+            self._require_clear()
+            await self.gateway.__aenter__()
+            account = self.gateway.account
+            if (type(account.get("margin_mode")) is not int
+                    or account["margin_mode"] != self.config.margin_mode
+                    or account.get("currency") != self.config.currency
+                    or account.get("trade_allowed") is not True):
+                raise MT5GatewayError("ACCOUNT_MISMATCH", "Unexpected currency, margin mode or trade permission")
+            self._events = asyncio.create_task(self._drain_events())
+            for symbol, raw in self.gateway.instruments.items():
+                self._require_linear_market(raw)
+                self._contracts[symbol] = MT5Contract.from_symbol(raw, AssetClass.CRYPTOCURRENCY, 0)
+                await self.gateway.subscribe(symbol, execution=True)
+            if await self.gateway.request("orders") != [] or await self.gateway.request("positions") != []:
+                raise MT5GatewayError("NOT_FLAT", "MT5 demo startup requires complete empty order and position reads")
+            self._require_clear()
+            return self
+        except BaseException:
+            await self.__aexit__()
+            raise
+
+    async def __aexit__(self, *_):
+        try:
+            if self._events is not None:
+                self._events.cancel()
+                await asyncio.gather(self._events, return_exceptions=True)
+                self._events = None
+            await self.gateway.close()
+        finally:
+            if self._db is not None:
+                self._db.close()
+                self._db = None
+
+    async def _drain_events(self):
+        # Targeted broker queries provide the outcome. Keep subscription traffic drained
+        # so quote batches cannot starve order responses or grow the execution queue.
+        try:
+            while True:
+                await self.gateway.next_event()
+        except MT5GatewayError:
+            return
+
+    def _require_clear(self):
+        if self._db is None:
+            raise MT5GatewayError("DISCONNECTED", "Open an exact MT5 execution session first")
+        if self._db.execute(
+            "SELECT 1 FROM market_intents WHERE scope = ? AND pending = 1", (self._scope,)
+        ).fetchone():
+            raise MT5GatewayError("OUTCOME_UNKNOWN", "An unresolved MT5 intent requires broker reconciliation")
+
+    def _record(self, request_key):
+        try:
+            self._db.execute("INSERT INTO market_intents VALUES (?, ?, 1)", (self._scope, request_key))
+        except sqlite3.IntegrityError as error:
+            self._require_clear()
+            raise ValueError("Duplicate MT5 client order ID") from error
+
+    @staticmethod
+    def _require_linear_market(raw):
+        if (any(type(raw.get(key)) is not int for key in
+                ("trade_calc_mode", "trade_exemode", "order_mode", "filling_mode"))
+                or raw["trade_calc_mode"] not in {2, 3, 4}
+                or raw["trade_exemode"] not in {2, 3}
+                or not raw["order_mode"] & 1 or not raw["filling_mode"] & 3):
+            raise ValueError("Broker contract does not permit qualified linear CFD market execution")
+
+    async def _close_ticket(self, symbol, side, lots, position_id):
+        positive_id(position_id)
+        rows = await self.gateway.request("positions", {"symbol": symbol})
+        if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+            raise ValueError("Invalid authoritative MT5 positions")
+        positions = [row for row in rows if row.get("identifier") == position_id]
+        if len(positions) != 1:
+            raise ValueError("MT5 close requires an unambiguous live position identifier")
+        pos = positions[0]
+        if (pos.get("symbol") != symbol or type(pos.get("magic")) is not int
+                or pos["magic"] != self.config.magic or type(pos.get("type")) is not int
+                or pos["type"] != 1 - side):
+            raise ValueError("MT5 close violates exact position ownership or side")
+        if lots > number(pos["volume"]):
+            raise ValueError("MT5 close quantity exceeds current position volume")
+        return positive_id(pos.get("ticket"))
+
+    async def submit(self, symbol, side, quantity, tif, client_id, *, position_id=None, on_submitted=None):
+        if (not isinstance(client_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,31}", client_id)
+                or side not in SIDES or tif not in FILLINGS):
+            raise ValueError("Exact client order ID, market side and IOC/FOK required")
+        async with self._lock:
+            self._require_clear()
+            if self._events.done():
+                raise MT5GatewayError("DISCONNECTED", "Reconcile before reopening the MT5 session")
+            if symbol not in self._contracts:
+                raise ValueError("The symbol is outside this execution session")
+            lots = self._contracts[symbol].quantity_to_lots(quantity)
+            raw = self.gateway.instruments[symbol]
+            filling_flag, filling_code = FILLINGS[tif]
+            if not raw["filling_mode"] & filling_flag:
+                raise ValueError("Broker does not support the requested filling policy")
+            native_side = SIDES[side]
+            request = dict(action=1, symbol=symbol, type=native_side, volume=format(lots, "f"),
+                           type_filling=filling_code, type_time=0, magic=self.config.magic,
+                           deviation=self.config.deviation, comment=client_id)
+            if position_id is not None:
+                request["position"] = await self._close_ticket(symbol, native_side, lots, position_id)
+            request_key = f"mt5:{self.config.profile.login}:{self.config.magic}:{client_id}"
+            self._record(request_key)
+            try:
+                if on_submitted is not None:
+                    on_submitted()
+                reply = await self.gateway.request("send", {"request_key": request_key, "request": request})
+                outcome = await self._confirm(reply, symbol, native_side, lots, position_id)
+                if self._db.execute("UPDATE market_intents SET pending = 0 WHERE scope = ? AND intent = ?",
+                                    (self._scope, request_key)).rowcount != 1:
+                    raise RuntimeError("MT5 intent result could not be durably recorded")
+            except asyncio.CancelledError:
+                await self.gateway.close()
+                raise
+            except Exception as error:
+                await self.gateway.close()
+                raise MT5GatewayError("OUTCOME_UNKNOWN", "Reconcile broker tickets before further submission") from error
+            return outcome
+
+    async def _confirm(self, ack, symbol, side, lots, position_id):
+        if not isinstance(ack, dict) or type(ack.get("retcode")) is not int:
+            raise ValueError("Unknown MT5 submission response")
+        code = ack["retcode"]
+        if code in DEFINITIVE_REFUSALS and ack.get("order", 0) == ack.get("deal", 0) == 0:
+            return MT5MarketOutcome("REJECTED", None, None, retcode=code)
+        if code not in ACKNOWLEDGED:
+            raise ValueError("Unclassified MT5 submission response")
+        ticket = positive_id(ack.get("order"))
+        try:
+            async with asyncio.timeout(self.config.confirmation_timeout):
+                while True:
+                    order = await self.gateway.request("history_orders", {"ticket": ticket})
+                    deals = await self.gateway.request("deals", {"order": ticket})
+                    outcome = self._authoritative(ticket, symbol, side, lots, position_id, order, deals)
+                    if outcome is not None:
+                        expected_deal = ack.get("deal", 0)
+                        if expected_deal and expected_deal not in {fill.trade_id for fill in outcome.fills}:
+                            raise ValueError("Acknowledged deal is missing from authoritative fills")
+                        return outcome
+                    await asyncio.sleep(.05)
+        except TimeoutError:
+            raise ValueError("MT5 terminal order and deal facts did not arrive") from None
+
+    def _authoritative(self, ticket, symbol, side, lots, position_id, orders, deals):
+        if not isinstance(orders, list) or len(orders) > 1 or not isinstance(deals, list):
+            raise ValueError("MT5 returned invalid targeted order history")
+        if not orders:
+            return None
+        order = orders[0]
+        if (order["ticket"], order["symbol"], order["type"], order["magic"]) != (
+                ticket, symbol, side, self.config.magic) or number(order["volume_initial"]) != lots:
+            raise ValueError("MT5 targeted order identity differs from the intent")
+        status = TERMINAL_STATES.get(order["state"])
+        if status is None:
+            return None
+        remaining = number(order["volume_current"])
+        if not 0 <= remaining <= lots:
+            raise ValueError("MT5 terminal order reports an invalid remaining quantity")
+        expected_lots = lots - remaining
+        contract = self._contracts[symbol]
+        fills = {}
+        filled_lots = Decimal(0)
+        for deal in deals:
+            if (deal["order"], deal["symbol"], deal["type"], deal["magic"], deal["entry"]) != (
+                    ticket, symbol, side, self.config.magic, int(position_id is not None)):
+                raise ValueError("MT5 targeted deal identity differs from the intent")
+            trade = positive_id(deal["ticket"])
+            position = positive_id(deal["position_id"])
+            if (order["position_id"] != position or (position_id is not None and position != position_id)
+                    or trade in fills):
+                raise ValueError("MT5 targeted deal has a foreign position or duplicate ticket")
+            volume, price = number(deal["volume"]), number(deal["price"])
+            if (volume <= 0 or volume % contract.step or price <= 0
+                    or price % number(str(contract.instrument.price_increment))):
+                raise ValueError("MT5 deal violates broker quantity or price increments")
+            filled_lots += volume
+            fills[trade] = MT5Fill(trade, position, volume * contract.contract_size, price,
+                                   -(number(deal["commission"]) + number(deal["fee"])),
+                                   timestamp(deal["time_msc"]))
+        if filled_lots > expected_lots or (status == "REJECTED" and filled_lots != 0):
+            raise ValueError("MT5 order and deal quantities conflict")
+        if filled_lots != expected_lots:
+            return None
+        if status == "FILLED" and (remaining != 0 or not fills):
+            raise ValueError("MT5 filled order has no exact fill evidence")
+        return MT5MarketOutcome(status, ticket, timestamp(order["time_done_msc"]),
+                                tuple(sorted(fills.values(), key=lambda fill: (fill.time_ns, fill.trade_id))))
