@@ -123,6 +123,12 @@ class MT5MarketExecution:
                 "scope TEXT NOT NULL, venue_ticket INTEGER NOT NULL, client_id TEXT NOT NULL, "
                 "PRIMARY KEY (scope, venue_ticket), UNIQUE (scope, client_id))"
             )
+            self._db.execute(
+                "CREATE TABLE IF NOT EXISTS confirmed_broker_times ("
+                "scope TEXT NOT NULL, kind TEXT NOT NULL, ticket INTEGER NOT NULL, field TEXT NOT NULL, "
+                "broker_ns INTEGER NOT NULL, utc_ns INTEGER NOT NULL, "
+                "PRIMARY KEY (scope, kind, ticket, field))"
+            )
             self._require_clear()
             await self.gateway.__aenter__()
             account = self.gateway.account
@@ -197,12 +203,26 @@ class MT5MarketExecution:
         ).fetchone()
         return ClientOrderId(match[0]) if match else None
 
-    def _settle(self, request_key, client_id, outcome):
+    def report_source_time(self, broker_ns, kind, ticket, field):
+        match = self._db.execute(
+            "SELECT broker_ns, utc_ns FROM confirmed_broker_times "
+            "WHERE scope = ? AND kind = ? AND ticket = ? AND field = ?",
+            (self._scope, kind, ticket, field),
+        ).fetchone()
+        if match is None:
+            return self.broker_clock.historical_utc_ns(broker_ns)
+        if broker_ns != match[0]:
+            raise MT5GatewayError("CLOCK_CONFLICT", "Known MT5 record changed its original broker time")
+        return match[1]
+
+    def _settle(self, request_key, client_id, outcome, *, raw_outcome):
         self._db.execute("BEGIN IMMEDIATE")
         try:
             if outcome.order_id is not None:
                 self._db.execute("INSERT INTO confirmed_order_bindings VALUES (?, ?, ?)",
                                  (self._scope, outcome.order_id, client_id))
+                if raw_outcome is not None:
+                    self._save_broker_times(raw_outcome, outcome)
             if self._db.execute("UPDATE market_intents SET pending = 0 WHERE scope = ? AND intent = ?",
                                 (self._scope, request_key)).rowcount != 1:
                 raise RuntimeError("MT5 intent result could not be durably recorded")
@@ -210,6 +230,17 @@ class MT5MarketExecution:
         except BaseException:
             self._db.execute("ROLLBACK")
             raise
+
+    def _save_broker_times(self, raw, utc):
+        rows = [
+            (self._scope, "order", raw.order_id, "time_setup_msc", raw.accepted_ns, utc.accepted_ns),
+            (self._scope, "order", raw.order_id, "time_done_msc", raw.time_ns, utc.time_ns),
+        ]
+        rows.extend(
+            (self._scope, "deal", source.trade_id, "time_msc", source.time_ns, normalized.time_ns)
+            for source, normalized in zip(raw.fills, utc.fills, strict=True)
+        )
+        self._db.executemany("INSERT INTO confirmed_broker_times VALUES (?, ?, ?, ?, ?, ?)", rows)
 
     def _record(self, request_key):
         try:
@@ -276,11 +307,12 @@ class MT5MarketExecution:
                 before_send = time.time_ns()
                 reply = await self.gateway.request("send", {"request_key": request_key, "request": request})
                 outcome = await self._confirm(reply, symbol, native_side, lots, position_id)
+                raw_outcome = None
                 if self.broker_clock is not None:
-                    outcome = self._normalize_outcome(outcome, before_send)
+                    raw_outcome, outcome = outcome, self._normalize_outcome(outcome, before_send)
                 if on_confirmed is not None:
                     on_confirmed(outcome)
-                self._settle(request_key, client_id, outcome)
+                self._settle(request_key, client_id, outcome, raw_outcome=raw_outcome)
             except asyncio.CancelledError:
                 await self.gateway.close()
                 raise

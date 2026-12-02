@@ -71,8 +71,8 @@ class MT5Reconciler:
             raise ValueError("MT5 quantity violates the venue lot contract")
         return m.Quantity.from_str(format(units, f".{contract.instrument.size_precision}f"))
 
-    def _source_time(self, raw):
-        return self.to_utc(timestamp(raw))
+    def _source_time(self, kind, row, field):
+        return self.to_utc(timestamp(row[field]), kind, positive_id(row["ticket"]), field)
 
     def _order(self, row, now):
         spec = self.contracts[row["symbol"]]
@@ -102,8 +102,8 @@ class MT5Reconciler:
                 or (status == m.OrderStatus.REJECTED and remaining != first)
                 or (status == m.OrderStatus.PARTIALLY_FILLED and not 0 < remaining < first)):
             raise ValueError("MT5 order state and quantities disagree")
-        accepted = self._source_time(row["time_setup_msc"])
-        last = self._source_time(row["time_done_msc"]) if row["time_done_msc"] else accepted
+        accepted = self._source_time("order", row, "time_setup_msc")
+        last = self._source_time("order", row, "time_done_msc") if row["time_done_msc"] else accepted
         if last < accepted:
             raise ValueError("MT5 order timestamps disagree")
         position = self._venue_id(row["position_id"])
@@ -126,7 +126,7 @@ class MT5Reconciler:
         if units.as_decimal() <= 0 or price <= 0 or price % number(str(instrument.price_increment)):
             raise ValueError("MT5 deal violates contract increments")
         fee = -(number(row["commission"]) + number(row["fee"]))
-        source = self._source_time(row["time_msc"])
+        source = self._source_time("deal", row, "time_msc")
         if source < order.ts_accepted:
             raise ValueError("MT5 deal predates its order")
         return m.FillReport(
@@ -145,7 +145,7 @@ class MT5Reconciler:
             raise ValueError("Invalid MT5 open position snapshot")
         return m.PositionStatusReport(
             self.account_id, contract.instrument.id, POSITION_SIDES[row["type"]], units,
-            self._source_time(row["time_update_msc"]), now, venue_position_id=position_id, avg_px_open=price,
+            self._source_time("position", row, "time_update_msc"), now, venue_position_id=position_id, avg_px_open=price,
         )
 
     def _positions(self, rows, now):

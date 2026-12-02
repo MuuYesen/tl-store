@@ -34,7 +34,7 @@ class MT5ExecutionClient(ExecutionClient):
             self.transport = transport
             self._reconciler = MT5Reconciler(
                 transport.gateway.request, transport._contracts, self.account_id, self.base_currency,
-                broker_clock.historical_utc_ns, transport.report_client_order_id, self.clock.timestamp_ns,
+                transport.report_source_time, transport.report_client_order_id, self.clock.timestamp_ns,
             )
             snapshot, _ = await self._snapshot()
             if snapshot.positions or any(self._is_open(order) for order in snapshot.orders):

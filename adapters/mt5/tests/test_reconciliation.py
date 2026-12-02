@@ -30,7 +30,7 @@ def setup(responses):
 
     contract = MT5Contract.from_symbol(CONTRACT, m.AssetClass.CRYPTOCURRENCY, 1)
     reconciler = MT5Reconciler(request, {"BTCUSD": contract}, m.AccountId("MT5-53092700"),
-                              m.Currency.from_str("USD"), lambda source: source,
+                              m.Currency.from_str("USD"), lambda source, *_identity: source,
                               lambda row: m.ClientOrderId(row["comment"]),
                               lambda: 10_000_000_000)
     return reconciler, calls

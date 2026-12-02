@@ -239,3 +239,20 @@ def test_restart_recovers_client_identity_by_confirmed_ticket_even_if_broker_rew
             assert execution.report_client_order_id(dict(ORDER, ticket=4242, comment="C01")) is None
             assert execution.report_client_order_id(dict(ORDER, magic=4242)) is None
     run_case(tmp_path, scenario)
+
+
+def test_reconnect_can_normalize_an_exact_prior_broker_record_from_durable_evidence(tmp_path):
+    from tl_store.mt5.broker_clock import MT5BrokerClock
+
+    async def scenario(config, _calls):
+        async with MT5MarketExecution(config, broker_clock=MT5BrokerClock()) as execution:
+            await execution.submit("BTCUSD", "BUY", Decimal("0.02"), "IOC", "C01")
+        async with MT5MarketExecution(config, broker_clock=MT5BrokerClock()) as execution:
+            raw_msc = FIXTURE_STAMP_MS + 10_800_000
+            assert execution.report_source_time(raw_msc * 1_000_000, "deal", 78, "time_msc") == FIXTURE_STAMP_MS * 1_000_000
+            assert execution.report_source_time(raw_msc * 1_000_000, "order", 77, "time_done_msc") == FIXTURE_STAMP_MS * 1_000_000
+            with pytest.raises(MT5GatewayError, match="Historical MT5 time predates"):
+                execution.report_source_time(raw_msc * 1_000_000, "deal", 999, "time_msc")
+            with pytest.raises(MT5GatewayError, match="CLOCK_CONFLICT"):
+                execution.report_source_time((raw_msc + 1) * 1_000_000, "deal", 78, "time_msc")
+    run_case(tmp_path, scenario, clock_facts=True)
