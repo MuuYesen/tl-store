@@ -195,3 +195,39 @@ def test_native_reconnect_refuses_complete_history_with_unproven_utc_span(tmp_pa
         assert not outputs
         assert not any(op == "send" for op, _ in calls)
     run_case(tmp_path, scenario, clock_facts=True, close_history=True, uncalibrated_history=True)
+
+
+def test_recovered_native_position_uses_persisted_fill_time_and_identity(tmp_path):
+    from dataclasses import replace
+    from test_execution import ORDER
+    reports = []
+    replies = {"orders": []}
+    native_time = FIXTURE_STAMP_MS + 10_800_000
+
+    async def scenario(config, calls):
+        options = replace(config, recover_owned_position=True, on_startup_positions=reports.append)
+        client, orders = native_client(options)
+        observe_native_outputs(client)
+        await client._connect()
+        try:
+            await client._submit_order(buy(orders, "C01"))
+        finally:
+            await client._disconnect()
+        replies.update(
+            positions=[dict(identifier=999, ticket=999, type=0, symbol="BTCUSD", magic=123,
+                            volume="0.02", price_open="61000.00", time_update_msc=native_time)],
+            history_orders=[dict(ORDER, type_filling=1, time_setup_msc=native_time-1, time_done_msc=native_time)],
+        )
+        await client._connect()
+        try:
+            assert reports[0] == ()
+            position, = reports[1]
+            assert (str(position.venue_position_id), position.position_side, position.quantity.as_decimal(),
+                    position.ts_last) == ("999", m.PositionSide.LONG, Decimal("0.02"), FIXTURE_STAMP_MS * 1_000_000)
+            mass = await client._generate_mass_status(5)
+            assert mass.order_reports[m.VenueOrderId("77")].client_order_id == m.ClientOrderId("C01")
+            assert sum(op == "send" for op, _ in calls) == 1
+        finally:
+            await client._disconnect()
+
+    run_case(tmp_path, scenario, replies=replies, clock_facts=True)
