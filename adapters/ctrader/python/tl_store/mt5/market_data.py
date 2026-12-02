@@ -99,9 +99,10 @@ class MT5QuoteProjector:
 
 
 class MT5DataClient(MarketDataClient):
-    def __init__(self, *, options, asset_class, **kwargs):
+    def __init__(self, *, options, asset_class, qualification_only=False, **kwargs):
         super().__init__(**kwargs)
         self._mt5_options = options
+        self._qualification_only = qualification_only
         self._mt5_asset_class = asset_class
         self._mt5_source = None
         self._mt5_projector = None
@@ -110,6 +111,8 @@ class MT5DataClient(MarketDataClient):
         self._mt5_symbols = set()
 
     async def _connect(self):
+        if self._qualification_only:
+            raise MT5GatewayError("QUALIFICATION_ONLY", "MT5 Store is limited to offline assembly")
         source = MT5ReadOnlyCollector(self._mt5_options)
         async with asyncio.timeout(30):
             await source.__aenter__()
@@ -173,12 +176,14 @@ class MT5DataClient(MarketDataClient):
 
 
 class MT5DataClientFactory(DataClientFactory):
-    def __init__(self, options, asset_class):
+    def __init__(self, options, asset_class, *, qualification_only=False):
         if not isinstance(options, MT5ReadOnlyConfig):
             raise TypeError("MT5ReadOnlyConfig required")
         self.options = options
         self.asset_class = asset_class
+        self.qualification_only = qualification_only
 
     def create(self, *, name, config, cache, clock):
         return MT5DataClient(name=name, config=config, cache=cache, clock=clock, venue=Venue("MT5"),
-                             options=self.options, asset_class=self.asset_class)
+                             options=self.options, asset_class=self.asset_class,
+                             qualification_only=self.qualification_only)

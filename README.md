@@ -66,7 +66,8 @@ from tl_store import ctrader
 平仓须提供稳定持仓 ID，发送前用当前票号验证方向、数量和策略 magic。
 执行实例须使用独立持久目录。未决意图会阻止重启后开启执行，待经券商订单和成交对账处理。
 候选数据与执行客户端使用当前会话两条新鲜报价校准券商时钟。回放报价保留在原生采集路径，实时秒线从校准后的新报价开始。
-候选执行工厂已通过正式 NautilusTrader `2.0.0rc7` 的离线 LiveNode 装配和回环执行测试。Store 注册、完整的启动及重连历史对账、真实 Demo 登录与成交仍待验收。
+候选执行工厂已通过正式 NautilusTrader `2.0.0rc7` 的离线 LiveNode 装配和回环执行测试。`tl_store.mt5.store.build_adapter` 可离线验证 Store API 2 和 BTCUSD 一秒 mid 行情装配。装配要求独立的只读与执行监听端口及令牌，以及保留未决订单的原生对账策略。
+候选装配会阻止网络启动，Store 注册、完整的启动及重连历史对账、真实 Demo 登录与成交仍待验收。
 
 ```sh
 python -m pip install '.[test]'

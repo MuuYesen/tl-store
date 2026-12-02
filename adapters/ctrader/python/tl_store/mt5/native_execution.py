@@ -12,12 +12,15 @@ from .market_data import number
 
 
 class MT5ExecutionClient(ExecutionClient):
-    def __init__(self, *, options, **kwargs):
+    def __init__(self, *, options, qualification_only=False, **kwargs):
         super().__init__(**kwargs)
         self.options = options
+        self.qualification_only = qualification_only
         self.transport = None
 
     async def _connect(self):
+        if self.qualification_only:
+            raise MT5GatewayError("QUALIFICATION_ONLY", "MT5 Store is limited to offline assembly")
         broker_clock = MT5BrokerClock()
         transport = MT5MarketExecution(self.options, broker_clock=broker_clock)
         try:
@@ -136,10 +139,11 @@ class MT5ExecutionClient(ExecutionClient):
 class MT5ExecutionClientFactory(ExecutionClientFactory):
     _tradelearn_order_groups = False
 
-    def __init__(self, options):
+    def __init__(self, options, *, qualification_only=False):
         if not isinstance(options, MT5ExecutionConfig):
             raise TypeError("MT5ExecutionConfig required")
         self.options = options
+        self.qualification_only = qualification_only
 
     def create(self, *, name, config, cache, clock, trader_id):
         return MT5ExecutionClient(
@@ -147,4 +151,5 @@ class MT5ExecutionClientFactory(ExecutionClientFactory):
             venue=m.Venue("MT5"), account_id=m.AccountId(f"MT5-{self.options.profile.login}"),
             account_type=m.AccountType.MARGIN, oms_type=m.OmsType.HEDGING,
             base_currency=m.Currency.from_str(self.options.currency), options=self.options,
+            qualification_only=self.qualification_only,
         )
