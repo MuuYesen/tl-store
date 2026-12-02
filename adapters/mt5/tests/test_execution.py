@@ -256,3 +256,31 @@ def test_reconnect_can_normalize_an_exact_prior_broker_record_from_durable_evide
             with pytest.raises(MT5GatewayError, match="CLOCK_CONFLICT"):
                 execution.report_source_time((raw_msc + 1) * 1_000_000, "deal", 78, "time_msc")
     run_case(tmp_path, scenario, clock_facts=True)
+
+
+def test_recovery_requires_bound_unchanged_owned_inventory(tmp_path):
+    from dataclasses import replace
+    replies = {"orders": []}
+    pos = dict(identifier=999, ticket=999, type=0, symbol="BTCUSD", magic=123,
+               volume="0.02", time_update_msc=1001)
+
+    async def scenario(config, calls):
+        async with MT5MarketExecution(config) as session:
+            await session.submit("BTCUSD", "BUY", Decimal("0.02"), "IOC", "C01")
+        replies["positions"] = [pos]
+        recovery = replace(config, recover_owned_position=True)
+        async with MT5MarketExecution(recovery) as session:
+            assert session.recovered_position == ("BTCUSD", 999, 0, Decimal("0.02"))
+        for invalid in ([dict(pos, magic=456)], [dict(pos, volume="0.01")], [pos, pos]):
+            replies["positions"] = invalid
+            with pytest.raises(MT5GatewayError):
+                async with MT5MarketExecution(recovery):
+                    pytest.fail("unproven inventory")
+        replies["positions"] = [pos]
+        replies["history_orders"] = [dict(ORDER, ticket=555)]
+        with pytest.raises(MT5GatewayError):
+            async with MT5MarketExecution(recovery):
+                pytest.fail("unbound history")
+        assert sum(op == "send" for op, _ in calls) == 1
+
+    run_case(tmp_path, scenario, replies=replies)

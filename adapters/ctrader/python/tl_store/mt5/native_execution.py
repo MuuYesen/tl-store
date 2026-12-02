@@ -37,12 +37,19 @@ class MT5ExecutionClient(ExecutionClient):
                 transport.report_source_time, transport.report_client_order_id, self.clock.timestamp_ns,
             )
             snapshot, _ = await self._snapshot()
-            if snapshot.positions or any(self._is_open(order) for order in snapshot.orders):
-                raise MT5GatewayError("NOT_FLAT", "MT5 startup history disagrees with a flat account")
+            reports = tuple(snapshot.positions)
+            actual = tuple((str(r.instrument_id.symbol), int(str(r.venue_position_id)),
+                            0 if r.position_side == m.PositionSide.LONG else 1, r.quantity.as_decimal())
+                           for r in reports)
+            expected = (transport.recovered_position,) if transport.recovered_position else ()
+            if actual != expected or any(self._is_open(order) for order in snapshot.orders):
+                raise MT5GatewayError("NOT_FLAT", "MT5 startup inventory changed during reconciliation")
             account = self._project_account(transport.gateway.account)
             for contract in transport._contracts.values():
                 self._handle_instrument(contract.instrument)
             self._emit_funds(account)
+            if self.options.on_startup_positions is not None:
+                self.options.on_startup_positions(reports)
         except BaseException:
             await transport.__aexit__()
             self.transport = self._reconciler = None
@@ -101,7 +108,9 @@ class MT5ExecutionClient(ExecutionClient):
         if self.transport is None or self._reconciler is None:
             raise MT5GatewayError("DISCONNECTED", "MT5 reconciliation is not connected")
         end = time.time_ns() if end is None else self._time_ns(end)
-        lookback = 24 * 60 if lookback_mins is None else lookback_mins
+        lookback = lookback_mins
+        if lookback is None:
+            lookback = 5 if self.options.recover_owned_position else 24 * 60
         if type(lookback) is not int or not 0 < lookback <= 30 * 24 * 60:
             raise ValueError("Invalid bounded MT5 reconciliation lookback")
         start = max(0, end - lookback * 60_000_000_000) if start is None else self._time_ns(start)

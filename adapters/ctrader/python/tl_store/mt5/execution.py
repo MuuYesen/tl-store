@@ -1,6 +1,7 @@
 """Exact MT5 market submission and broker-confirmed trade facts."""
 
 import asyncio
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from pathlib import Path
@@ -35,6 +36,8 @@ class MT5ExecutionConfig:
     timeout: float = 10
     confirmation_timeout: float = 5
     deviation: int = 0
+    recover_owned_position: bool = False
+    on_startup_positions: Callable | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self):
         if not isinstance(self.profile, GatewayProfile) or not self.profile.demo:
@@ -99,6 +102,8 @@ class MT5MarketExecution:
         self._scope = f"{config.profile.server}:{config.profile.login}"
         self._db = None
         self._lock = asyncio.Lock()
+        self.recovered_position = None
+        self._position_times = {}
         self._contracts = {}
         self._events = None
 
@@ -142,8 +147,16 @@ class MT5MarketExecution:
                 self._require_linear_market(raw)
                 self._contracts[symbol] = MT5Contract.from_symbol(raw, AssetClass.CRYPTOCURRENCY, 0)
                 await self.gateway.subscribe(symbol, execution=True)
-            if await self.gateway.request("orders") != [] or await self.gateway.request("positions") != []:
-                raise MT5GatewayError("NOT_FLAT", "MT5 demo startup requires complete empty order and position reads")
+            self.recovered_position = None
+            self._position_times.clear()
+            if await self.gateway.request("orders") != []:
+                raise MT5GatewayError("NOT_FLAT", "MT5 startup requires zero working orders")
+            positions = await self.gateway.request("positions")
+            if positions != []:
+                if (self.config.recover_owned_position is not True or not isinstance(positions, list)
+                        or len(positions) != 1):
+                    raise MT5GatewayError("NOT_FLAT", "MT5 startup inventory requires reconciliation")
+                await self._recover_position(positions[0])
             if self.broker_clock is not None:
                 try:
                     await asyncio.wait_for(self._clock_ready.wait(), timeout=self.config.timeout)
@@ -193,6 +206,57 @@ class MT5MarketExecution:
         ).fetchone():
             raise MT5GatewayError("OUTCOME_UNKNOWN", "An unresolved MT5 intent requires broker reconciliation")
 
+    async def _recover_position(self, pos):
+        error = MT5GatewayError("UNPROVEN_POSITION", "MT5 position and settled strategy orders must reconcile")
+        symbol = pos["symbol"]
+        side = pos["type"]
+        identifier = positive_id(pos["identifier"])
+        ticket = positive_id(pos["ticket"])
+        if symbol not in self._contracts or pos.get("magic") != self.config.magic or side not in (0, 1):
+            raise error
+        scope = {"position": identifier}
+        orders = await self.gateway.request("history_orders", scope)
+        deals = await self.gateway.request("deals", scope)
+        if not orders or not deals:
+            raise error
+        bound = set()
+        for row in orders:
+            client = self.report_client_order_id(row)
+            if row["position_id"] != identifier or row["symbol"] != symbol or client is None:
+                raise error
+            key = f"mt5:{self.config.profile.login}:{self.config.magic}:{client}"
+            settled = self._db.execute("SELECT pending FROM market_intents WHERE scope=? AND intent=?",
+                                       (self._scope, key)).fetchone()
+            if settled != (0,) or row["ticket"] in bound:
+                raise error
+            bound.add(row["ticket"])
+        net = Decimal(0)
+        seen = set()
+        update = timestamp(pos["time_update_msc"])
+        for row in sorted(deals, key=lambda item: (item["time_msc"], item["ticket"])):
+            deal = positive_id(row["ticket"])
+            if (deal in seen or row["position_id"] != identifier or row["symbol"] != symbol
+                    or row["magic"] != self.config.magic or row["order"] not in bound
+                    or row["type"] not in (0, 1) or row["entry"] not in (0, 1)):
+                raise error
+            seen.add(deal)
+            lots = number(row["volume"])
+            if lots <= 0:
+                raise error
+            delta = lots if row["type"] == 0 else -lots
+            if (row["entry"] == 0 and net * delta < 0
+                    or row["entry"] == 1 and (net * delta >= 0 or lots > abs(net))):
+                raise error
+            net += delta
+            if timestamp(row["time_msc"]) == update and self.broker_clock is not None:
+                utc = self.report_source_time(update, "deal", deal, "time_msc")
+                if self._position_times.setdefault((ticket, update), utc) != utc:
+                    raise error
+        volume = number(pos["volume"])
+        if volume <= 0 or net != (volume if side == 0 else -volume):
+            raise error
+        self.recovered_position = (symbol, identifier, side, volume * self._contracts[symbol].contract_size)
+
     def report_client_order_id(self, row):
         if row.get("magic") != self.config.magic:
             return None
@@ -210,6 +274,8 @@ class MT5MarketExecution:
             (self._scope, kind, ticket, field),
         ).fetchone()
         if match is None:
+            if kind == "position" and field == "time_update_msc" and (ticket, broker_ns) in self._position_times:
+                return self._position_times[ticket, broker_ns]
             return self.broker_clock.historical_utc_ns(broker_ns)
         if broker_ns != match[0]:
             raise MT5GatewayError("CLOCK_CONFLICT", "Known MT5 record changed its original broker time")
@@ -310,9 +376,13 @@ class MT5MarketExecution:
                 raw_outcome = None
                 if self.broker_clock is not None:
                     raw_outcome, outcome = outcome, self._normalize_outcome(outcome, before_send)
+                closed_market = outcome.status == "REJECTED" and outcome.retcode == 10018
+                if closed_market:
+                    self._settle(request_key, client_id, outcome, raw_outcome=raw_outcome)
                 if on_confirmed is not None:
                     on_confirmed(outcome)
-                self._settle(request_key, client_id, outcome, raw_outcome=raw_outcome)
+                if not closed_market:
+                    self._settle(request_key, client_id, outcome, raw_outcome=raw_outcome)
             except asyncio.CancelledError:
                 await self.gateway.close()
                 raise
