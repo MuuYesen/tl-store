@@ -7,6 +7,7 @@ from decimal import Decimal, InvalidOperation
 from nautilus_trader.live.clients import DataClientFactory, MarketDataClient
 from nautilus_trader.model import Cfd, Currency, InstrumentId, Price, Quantity, QuoteTick, Symbol, Venue
 
+from .broker_clock import MT5BrokerClock
 from .gateway import MT5GatewayError, SYMBOL
 from .readonly import MT5ReadOnlyCollector, MT5ReadOnlyConfig
 
@@ -67,7 +68,7 @@ class MT5Contract:
             raise ValueError("Quantity is outside the native MT5 broker lot contract")
         return lots
 
-    def quote(self, event):
+    def quote(self, event, *, utc_timestamp_ns):
         bid, ask = number(event["bid"]), number(event["ask"])
         digits = self.instrument.price_precision
         stamp, received = event["time_msc"], event.get("gateway_received_ns", 0)
@@ -76,12 +77,25 @@ class MT5Contract:
         if (event.get("event") != "quote" or event.get("symbol") != self.instrument.id.symbol.value
                 or bid <= 0 or ask < bid or bid.quantize(unit) != bid or ask.quantize(unit) != ask
                 or type(stamp) is not int or not 0 < stamp < 2**64 // 1_000_000
+                or type(utc_timestamp_ns) is not int or not 0 < utc_timestamp_ns < 2**64
                 or type(live) is not bool or (live and (type(received) is not int or not 0 < received < 2**64))):
             raise ValueError("Invalid MT5 quote observation")
         zero = Quantity.from_str(format(Decimal(0), f".{self.instrument.size_precision}f"))
         return QuoteTick(self.instrument.id, Price.from_str(format(bid, f".{digits}f")),
                          Price.from_str(format(ask, f".{digits}f")), zero, zero,
-                         stamp * 1_000_000, received if live else 0)
+                         utc_timestamp_ns, received if live else 0)
+
+
+class MT5QuoteProjector:
+    """Keep raw recovery quotes outside the live bar clock."""
+    def __init__(self):
+        self.clock = MT5BrokerClock()
+
+    def project(self, contract, event):
+        if not self.clock.observe(event) or not self.clock.ready:
+            return None
+        source_ns = event["time_msc"] * 1_000_000
+        return contract.quote(event, utc_timestamp_ns=self.clock.utc_ns(source_ns))
 
 
 class MT5DataClient(MarketDataClient):
@@ -90,6 +104,7 @@ class MT5DataClient(MarketDataClient):
         self._mt5_options = options
         self._mt5_asset_class = asset_class
         self._mt5_source = None
+        self._mt5_projector = None
         self._mt5_reader = None
         self._mt5_contracts = {}
         self._mt5_symbols = set()
@@ -99,6 +114,7 @@ class MT5DataClient(MarketDataClient):
         async with asyncio.timeout(30):
             await source.__aenter__()
         self._mt5_source = source
+        self._mt5_projector = MT5QuoteProjector()
         try:
             self._mt5_contracts = {
                 name: MT5Contract.from_symbol(source.instrument(name), self._mt5_asset_class, self.clock.timestamp_ns())
@@ -113,7 +129,7 @@ class MT5DataClient(MarketDataClient):
 
     async def _disconnect(self):
         reader, source = self._mt5_reader, self._mt5_source
-        self._mt5_reader = self._mt5_source = None
+        self._mt5_reader = self._mt5_source = self._mt5_projector = None
         self._mt5_symbols.clear()
         if reader is not None:
             reader.cancel()
@@ -146,7 +162,9 @@ class MT5DataClient(MarketDataClient):
                 if event["event"] == "gap":
                     raise MT5GatewayError("QUOTE_GAP", "Reconnect and resubscribe to the MT5 quote stream")
                 if event["event"] == "quote" and event["symbol"] in self._mt5_symbols:
-                    self._handle_data(self._mt5_contracts[event["symbol"]].quote(event))
+                    quote = self._mt5_projector.project(self._mt5_contracts[event["symbol"]], event)
+                    if quote is not None:
+                        self._handle_data(quote)
         except asyncio.CancelledError:
             raise
         except BaseException:

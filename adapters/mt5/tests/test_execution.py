@@ -1,5 +1,6 @@
 import asyncio
 import json
+import time
 from decimal import Decimal
 
 import pytest
@@ -10,19 +11,24 @@ from tl_store.mt5.execution import MT5ExecutionConfig, MT5MarketExecution
 from tl_store.mt5.gateway import GatewayProfile, MT5GatewayError
 
 
+FIXTURE_STAMP_MS = time.time_ns() // 1_000_000
+
+
 CONTRACT = dict(name="BTCUSD", digits=2, trade_tick_size="0.01", trade_contract_size="1",
                 volume_step="0.01", volume_min="0.01", volume_max="10",
                 currency_base="BTC", currency_profit="USD", trade_calc_mode=2,
                 filling_mode=2, trade_exemode=2, order_mode=1)
 ORDER = dict(ticket=77, symbol="BTCUSD", type=0, state=4, volume_initial="0.02",
-             volume_current="0", time_done_msc=1001, position_id=999, magic=123)
+             volume_current="0", time_setup_msc=1000, time_done_msc=1001, position_id=999, magic=123)
 DEAL = dict(ticket=78, order=77, symbol="BTCUSD", type=0, entry=0, position_id=999, magic=123,
             volume="0.02", price="61000.00", commission="-0.10", fee="0", time_msc=1001)
 
 
-def run_case(tmp_path, scenario, *, positions=(), replies=None, margin=2, gap_after_send=False, emit_quotes=False):
+def run_case(tmp_path, scenario, *, positions=(), replies=None, margin=2, gap_after_send=False, emit_quotes=False, clock_facts=False):
     replies = replies or {}
     calls = []
+    broker_offset = 10_800_000 if clock_facts else 0
+    native_stamp = FIXTURE_STAMP_MS if clock_facts else 1001
 
     async def handler(socket):
         async for raw in socket:
@@ -33,13 +39,14 @@ def run_case(tmp_path, scenario, *, positions=(), replies=None, margin=2, gap_af
                 "hello": dict(connected=True, account_login=PROFILE.login, account_server=PROFILE.server,
                               protocol_version=1, session="gateway-1", read_only=False, trade_allowed=True),
                 "account": dict(login=PROFILE.login, server=PROFILE.server, trade_mode=0,
-                                margin_mode=margin, currency="USD", trade_allowed=True),
+                                margin_mode=margin, currency="USD", trade_allowed=True, equity="100.00",
+                                margin="0", margin_free="100.00"),
                 "symbols": [CONTRACT],
                 "subscribe": dict(symbols=["BTCUSD"], execution=True, active_ea_symbols=["BTCUSD"]),
                 "orders": [],
                 "send": dict(retcode=10009, order=77, deal=78),
-                "history_orders": [ORDER],
-                "deals": [DEAL],
+                "history_orders": [dict(ORDER, time_setup_msc=native_stamp + broker_offset - 1, time_done_msc=native_stamp + broker_offset)],
+                "deals": [dict(DEAL, time_msc=native_stamp + broker_offset)],
             }.get(op)
             if op == "positions":
                 data = list(positions) if params else []
@@ -51,6 +58,14 @@ def run_case(tmp_path, scenario, *, positions=(), replies=None, margin=2, gap_af
                 await socket.wait_closed()
             else:
                 await socket.send(json.dumps({"id": req["id"], "ok": True, "data": data}))
+            if op == "subscribe" and clock_facts:
+                for delay in (2, 1):
+                    received = time.time_ns() - delay * 1_000_000
+                    await socket.send(json.dumps({
+                        "event": "quote", "symbol": "BTCUSD", "decision_ready": True,
+                        "gateway_received_ns": received,
+                        "time_msc": received // 1_000_000 + broker_offset,
+                    }))
             if op == "positions" and not params and emit_quotes:
                 for tick in range(1100):
                     await socket.send(json.dumps({"event": "quote", "symbol": "BTCUSD", "seq": tick}))

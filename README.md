@@ -65,7 +65,8 @@ from tl_store import ctrader
 `tl_store.mt5.execution.MT5MarketExecution` 提供单账户的市价 IOC/FOK 执行内核，首次连接须通过 Demo 身份、账户币种、对冲模式、EA 和空仓挂单检查。
 平仓须提供稳定持仓 ID，发送前用当前票号验证方向、数量和策略 magic。
 执行实例须使用独立持久目录。未决意图会阻止重启后开启执行，待经券商订单和成交对账处理。
-MT5 订单及成交确认、正式 Store 注册和实际 Demo 登录验收仍在迁移中。
+候选数据与执行客户端使用当前会话两条新鲜报价校准券商时钟。回放报价保留在原生采集路径，实时秒线从校准后的新报价开始。
+候选执行工厂已通过正式 NautilusTrader `2.0.0rc7` 的离线 LiveNode 装配和回环执行测试。Store 注册、完整的启动及重连历史对账、真实 Demo 登录与成交仍待验收。
 
 ```sh
 python -m pip install '.[test]'

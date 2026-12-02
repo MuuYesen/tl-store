@@ -1,0 +1,162 @@
+import asyncio
+from decimal import Decimal
+from types import SimpleNamespace
+
+import pytest
+from nautilus_trader import model as m
+from nautilus_trader.common import Cache, Clock, OrderFactory
+from nautilus_trader.config import ExecutionClientConfig
+from nautilus_trader.live.clients import ExecutionClient, ExecutionClientFactory
+
+from test_execution import run_case, DEAL, FIXTURE_STAMP_MS
+from tl_store.mt5.gateway import MT5GatewayError
+from tl_store.mt5.native_execution import MT5ExecutionClientFactory
+
+
+def native_client(config):
+    factory = MT5ExecutionClientFactory(config)
+    assert isinstance(factory, ExecutionClientFactory)
+    clock = Clock.new_test()
+    trader = m.TraderId("IC-MT5-001")
+    client = factory.create(name="MT5", config=ExecutionClientConfig(), cache=Cache(),
+                            clock=clock, trader_id=trader)
+    assert isinstance(client, ExecutionClient)
+    assert client.account_id == m.AccountId("MT5-53092700")
+    assert client.oms_type == m.OmsType.HEDGING
+    return client, OrderFactory(trader, m.StrategyId("IC-MT5-001"), clock)
+
+
+def observe_native_outputs(client):
+    outputs = []
+    for name in ("_handle_instrument", "generate_account_state", "generate_order_denied",
+                 "generate_order_submitted", "generate_order_accepted", "generate_order_filled",
+                 "generate_order_rejected", "generate_order_canceled"):
+        setattr(client, name, lambda *args, output=name: outputs.append((output, args)))
+    return outputs
+
+
+def buy(factory, order_id):
+    order = factory.market(m.InstrumentId.from_str("BTCUSD.MT5"), m.OrderSide.BUY,
+                           m.Quantity.from_str("0.02"), time_in_force=m.TimeInForce.IOC,
+                           client_order_id=m.ClientOrderId(order_id))
+    return SimpleNamespace(order=order, position_id=None, params=None)
+
+
+def test_factory_publishes_real_native_fill_from_broker_facts_and_normalizes_time(tmp_path):
+    async def scenario(config, calls):
+        client, orders = native_client(config)
+        outputs = observe_native_outputs(client)
+        try:
+            await client._connect()
+            await client._submit_order(buy(orders, "C01"))
+            names = [name for name, _ in outputs]
+            assert names == ["_handle_instrument", "generate_account_state", "generate_order_submitted",
+                             "generate_order_accepted", "generate_order_filled"]
+            assert outputs[-2][1][-1] == (FIXTURE_STAMP_MS - 1) * 1_000_000
+            event = outputs[-1][1]
+            assert event[1:4] == (m.VenueOrderId("77"), m.PositionId("999"), m.TradeId("78"))
+            assert event[4].as_decimal() == Decimal("0.02")
+            assert event[-1] == FIXTURE_STAMP_MS * 1_000_000
+            assert sum(op == "send" for op, _ in calls) == 1
+        finally:
+            await client._disconnect()
+    run_case(tmp_path, scenario, clock_facts=True)
+
+
+def test_native_unknown_outcome_leaves_submitted_and_latches(tmp_path):
+    async def scenario(config, calls):
+        client, orders = native_client(config)
+        outputs = observe_native_outputs(client)
+        try:
+            await client._connect()
+            with pytest.raises(MT5GatewayError, match="OUTCOME_UNKNOWN"):
+                await client._submit_order(buy(orders, "C01"))
+            assert [name for name, _ in outputs][-1] == "generate_order_submitted"
+            with pytest.raises(MT5GatewayError, match="OUTCOME_UNKNOWN"):
+                await client._submit_order(buy(orders, "C02"))
+            assert sum(op == "send" for op, _ in calls) == 1
+        finally:
+            await client._disconnect()
+    run_case(tmp_path, scenario, clock_facts=True, replies={"deals": []})
+
+
+def test_native_execution_waits_for_actual_fresh_clock_evidence(tmp_path):
+    async def scenario(config, calls):
+        client, _ = native_client(config)
+        outputs = observe_native_outputs(client)
+        with pytest.raises(MT5GatewayError, match="CLOCK_UNVERIFIED"):
+            await client._connect()
+        assert not outputs
+        assert not any(op == "send" for op, _ in calls)
+    run_case(tmp_path, scenario)
+
+
+def test_native_filled_order_refuses_terminal_facts_before_calibrated_utc_epoch(tmp_path):
+    async def scenario(config, calls):
+        client, orders = native_client(config)
+        outputs = observe_native_outputs(client)
+        try:
+            await client._connect()
+            with pytest.raises(MT5GatewayError, match="OUTCOME_UNKNOWN"):
+                await client._submit_order(buy(orders, "C01"))
+            assert [name for name, _ in outputs][-1] == "generate_order_submitted"
+        finally:
+            await client._disconnect()
+    run_case(tmp_path, scenario, clock_facts=True, replies={"deals": [dict(DEAL, time_msc=1)]})
+
+
+def test_native_factory_assembles_in_the_official_live_node_without_connecting(tmp_path):
+    from nautilus_trader.common import Environment, LoggerConfig
+    from nautilus_trader.live import LiveNode, LiveNodeConfig
+
+    async def scenario(config, calls):
+        node = LiveNode.build(
+            "MT5-OFFLINE",
+            LiveNodeConfig(environment=Environment.SANDBOX, trader_id=m.TraderId("IC-MT5-001"),
+                           logging=LoggerConfig(bypass_logging=True), data_clients={},
+                           exec_clients={"MT5": ExecutionClientConfig()}),
+            exec_factories={"MT5": MT5ExecutionClientFactory(config)},
+        )
+        assert isinstance(node, LiveNode)
+        assert calls == []
+        assert not config.intent_path.exists()
+    run_case(tmp_path, scenario)
+
+
+def test_native_duplicate_retains_original_order_state(tmp_path):
+    async def scenario(config, calls):
+        client, orders = native_client(config)
+        outputs = observe_native_outputs(client)
+        try:
+            await client._connect()
+            await client._submit_order(buy(orders, "C01"))
+            assert outputs[-1][0] == "generate_order_filled"
+            with pytest.raises(ValueError, match="Duplicate"):
+                await client._submit_order(buy(orders, "C01"))
+            assert outputs[-1][0] == "generate_order_filled"
+            assert sum(op == "send" for op, _ in calls) == 1
+        finally:
+            await client._disconnect()
+    run_case(tmp_path, scenario, clock_facts=True)
+
+
+def test_native_output_failure_keeps_confirmed_broker_intent_latched(tmp_path):
+    async def scenario(config, calls):
+        client, orders = native_client(config)
+        outputs = observe_native_outputs(client)
+
+        def unavailable(*_args):
+            raise RuntimeError("native event queue failed")
+
+        client.generate_order_filled = unavailable
+        try:
+            await client._connect()
+            with pytest.raises(MT5GatewayError, match="OUTCOME_UNKNOWN"):
+                await client._submit_order(buy(orders, "C01"))
+            assert outputs[-1][0] == "generate_order_accepted"
+        finally:
+            await client._disconnect()
+        with pytest.raises(MT5GatewayError, match="OUTCOME_UNKNOWN"):
+            await native_client(config)[0]._connect()
+        assert sum(op == "send" for op, _ in calls) == 1
+    run_case(tmp_path, scenario, clock_facts=True)

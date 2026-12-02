@@ -1,11 +1,12 @@
 """Exact MT5 market submission and broker-confirmed trade facts."""
 
 import asyncio
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from pathlib import Path
 import re
 import sqlite3
+import time
 
 from nautilus_trader.model import AssetClass
 
@@ -67,6 +68,11 @@ class MT5MarketOutcome:
     time_ns: int | None
     fills: tuple[MT5Fill, ...] = ()
     retcode: int | None = None
+    accepted_ns: int | None = None
+
+
+class DuplicateMT5Intent(ValueError):
+    """The client ID already exists in the persistent intent journal."""
 
 
 def positive_id(value):
@@ -84,8 +90,11 @@ def timestamp(value):
 class MT5MarketExecution:
     """Serialize exact market intents. Any unresolved intent latches across restarts."""
 
-    def __init__(self, config):
+    def __init__(self, config, *, broker_clock=None):
         self.config = config
+        self.broker_clock = broker_clock
+        self._clock_ready = asyncio.Event()
+        self._clock_error = None
         self.gateway = MT5Gateway(config.profile, config.token, readonly=False, timeout=config.timeout)
         self._scope = f"{config.profile.server}:{config.profile.login}"
         self._db = None
@@ -124,6 +133,14 @@ class MT5MarketExecution:
                 await self.gateway.subscribe(symbol, execution=True)
             if await self.gateway.request("orders") != [] or await self.gateway.request("positions") != []:
                 raise MT5GatewayError("NOT_FLAT", "MT5 demo startup requires complete empty order and position reads")
+            if self.broker_clock is not None:
+                try:
+                    await asyncio.wait_for(self._clock_ready.wait(), timeout=self.config.timeout)
+                except TimeoutError:
+                    self.broker_clock.require_ready()
+                if self._clock_error is not None:
+                    raise self._clock_error
+                self.broker_clock.require_ready()
             self._require_clear()
             return self
         except BaseException:
@@ -147,9 +164,15 @@ class MT5MarketExecution:
         # so quote batches cannot starve order responses or grow the execution queue.
         try:
             while True:
-                await self.gateway.next_event()
-        except MT5GatewayError:
-            return
+                event = await self.gateway.next_event()
+                if self.broker_clock is not None:
+                    self.broker_clock.observe(event)
+                    if self.broker_clock.ready:
+                        self._clock_ready.set()
+        except MT5GatewayError as error:
+            self._clock_error = error
+            self._clock_ready.set()
+            await self.gateway.close()
 
     def _require_clear(self):
         if self._db is None:
@@ -164,7 +187,7 @@ class MT5MarketExecution:
             self._db.execute("INSERT INTO market_intents VALUES (?, ?, 1)", (self._scope, request_key))
         except sqlite3.IntegrityError as error:
             self._require_clear()
-            raise ValueError("Duplicate MT5 client order ID") from error
+            raise DuplicateMT5Intent("Duplicate MT5 client order ID") from error
 
     @staticmethod
     def _require_linear_market(raw):
@@ -192,7 +215,8 @@ class MT5MarketExecution:
             raise ValueError("MT5 close quantity exceeds current position volume")
         return positive_id(pos.get("ticket"))
 
-    async def submit(self, symbol, side, quantity, tif, client_id, *, position_id=None, on_submitted=None):
+    async def submit(self, symbol, side, quantity, tif, client_id, *, position_id=None,
+                     on_submitted=None, on_confirmed=None):
         if (not isinstance(client_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,31}", client_id)
                 or side not in SIDES or tif not in FILLINGS):
             raise ValueError("Exact client order ID, market side and IOC/FOK required")
@@ -214,12 +238,19 @@ class MT5MarketExecution:
             if position_id is not None:
                 request["position"] = await self._close_ticket(symbol, native_side, lots, position_id)
             request_key = f"mt5:{self.config.profile.login}:{self.config.magic}:{client_id}"
+            if self.broker_clock is not None:
+                self.broker_clock.require_ready()
             self._record(request_key)
             try:
                 if on_submitted is not None:
                     on_submitted()
+                before_send = time.time_ns()
                 reply = await self.gateway.request("send", {"request_key": request_key, "request": request})
                 outcome = await self._confirm(reply, symbol, native_side, lots, position_id)
+                if self.broker_clock is not None:
+                    outcome = self._normalize_outcome(outcome, before_send)
+                if on_confirmed is not None:
+                    on_confirmed(outcome)
                 if self._db.execute("UPDATE market_intents SET pending = 0 WHERE scope = ? AND intent = ?",
                                     (self._scope, request_key)).rowcount != 1:
                     raise RuntimeError("MT5 intent result could not be durably recorded")
@@ -230,6 +261,19 @@ class MT5MarketExecution:
                 await self.gateway.close()
                 raise MT5GatewayError("OUTCOME_UNKNOWN", "Reconcile broker tickets before further submission") from error
             return outcome
+
+    def _normalize_outcome(self, outcome, before_send):
+        def to_utc(source_ns):
+            stamp = self.broker_clock.utc_ns(source_ns)
+            if stamp < before_send - 30_000_000_000:
+                raise MT5GatewayError("STALE_BROKER_FACT", "Order or deal predates the submitted intent")
+            return stamp
+
+        if outcome.time_ns is None:
+            return outcome
+        return replace(outcome, time_ns=to_utc(outcome.time_ns),
+                       accepted_ns=to_utc(outcome.accepted_ns),
+                       fills=tuple(replace(fill, time_ns=to_utc(fill.time_ns)) for fill in outcome.fills))
 
     async def _confirm(self, ack, symbol, side, lots, position_id):
         if not isinstance(ack, dict) or type(ack.get("retcode")) is not int:
@@ -297,5 +341,10 @@ class MT5MarketExecution:
             return None
         if status == "FILLED" and (remaining != 0 or not fills):
             raise ValueError("MT5 filled order has no exact fill evidence")
-        return MT5MarketOutcome(status, ticket, timestamp(order["time_done_msc"]),
-                                tuple(sorted(fills.values(), key=lambda fill: (fill.time_ns, fill.trade_id))))
+        accepted_ns = timestamp(order["time_setup_msc"])
+        terminal_ns = timestamp(order["time_done_msc"])
+        if accepted_ns > terminal_ns or any(fill.time_ns < accepted_ns for fill in fills.values()):
+            raise ValueError("MT5 order and deal clocks conflict")
+        return MT5MarketOutcome(status, ticket, terminal_ns,
+                                tuple(sorted(fills.values(), key=lambda fill: (fill.time_ns, fill.trade_id))),
+                                accepted_ns=accepted_ns)
