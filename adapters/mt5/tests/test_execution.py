@@ -24,11 +24,19 @@ DEAL = dict(ticket=78, order=77, symbol="BTCUSD", type=0, entry=0, position_id=9
             volume="0.02", price="61000.00", commission="-0.10", fee="0", time_msc=1001)
 
 
-def run_case(tmp_path, scenario, *, positions=(), replies=None, margin=2, gap_after_send=False, emit_quotes=False, clock_facts=False):
+def run_case(tmp_path, scenario, *, positions=(), replies=None, margin=2, gap_after_send=False, emit_quotes=False, clock_facts=False, close_history=False, uncalibrated_history=False):
     replies = replies or {}
     calls = []
     broker_offset = 10_800_000 if clock_facts else 0
     native_stamp = FIXTURE_STAMP_MS if clock_facts else 1001
+    start_utc = time.time_ns() // 1_000_000 - (60_000 if uncalibrated_history else 1_000)
+    first = dict(ORDER, type_filling=1, comment="C01",
+                 time_setup_msc=start_utc + broker_offset, time_done_msc=start_utc + broker_offset + 1)
+    end_utc = start_utc + 100
+    last = dict(first, ticket=88, comment="C02", type=1,
+                time_setup_msc=end_utc + broker_offset, time_done_msc=end_utc + broker_offset + 1)
+    first_deal = dict(DEAL, time_msc=first["time_done_msc"])
+    last_deal = dict(DEAL, ticket=89, order=88, entry=1, type=1, time_msc=last["time_done_msc"])
 
     async def handler(socket):
         async for raw in socket:
@@ -52,6 +60,11 @@ def run_case(tmp_path, scenario, *, positions=(), replies=None, margin=2, gap_af
                 data = list(positions) if params else []
             if op in replies:
                 data = replies[op]
+            if op in {"history_orders", "deals"}:
+                if "start" in params:
+                    data = ([last] if op == "history_orders" else [last_deal]) if close_history else []
+                if "position" in params and close_history:
+                    data = [first, last] if op == "history_orders" else [first_deal, last_deal]
             if op == "send" and gap_after_send:
                 await socket.send(json.dumps({"event": "gap", "symbol": "BTCUSD"}))
             if data is None:
@@ -60,7 +73,7 @@ def run_case(tmp_path, scenario, *, positions=(), replies=None, margin=2, gap_af
                 await socket.send(json.dumps({"id": req["id"], "ok": True, "data": data}))
             if op == "subscribe" and clock_facts:
                 for delay in (2, 1):
-                    received = time.time_ns() - delay * 1_000_000
+                    received = time.time_ns() - (5000 if close_history else 0) * 1_000_000 - delay * 1_000_000
                     await socket.send(json.dumps({
                         "event": "quote", "symbol": "BTCUSD", "decision_ready": True,
                         "gateway_received_ns": received,
@@ -213,3 +226,16 @@ def test_execution_drains_sustained_quote_notifications(tmp_path):
             result = await execution.submit("BTCUSD", "BUY", Decimal("0.02"), "IOC", "C01")
             assert result.status == "FILLED"
     run_case(tmp_path, scenario, emit_quotes=True)
+
+
+def test_restart_recovers_client_identity_by_confirmed_ticket_even_if_broker_rewrites_comment(tmp_path):
+    from nautilus_trader.model import ClientOrderId
+
+    async def scenario(config, _calls):
+        async with MT5MarketExecution(config) as execution:
+            await execution.submit("BTCUSD", "BUY", Decimal("0.02"), "IOC", "C01")
+        async with MT5MarketExecution(config) as execution:
+            assert execution.report_client_order_id(dict(ORDER, comment="venue replaced it")) == ClientOrderId("C01")
+            assert execution.report_client_order_id(dict(ORDER, ticket=4242, comment="C01")) is None
+            assert execution.report_client_order_id(dict(ORDER, magic=4242)) is None
+    run_case(tmp_path, scenario)

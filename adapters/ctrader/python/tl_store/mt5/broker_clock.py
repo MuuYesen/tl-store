@@ -16,6 +16,7 @@ class MT5BrokerClock:
         self._candidate = None
         self._received_ns = 0
         self._broker_ms = 0
+        self._interval_start_ms = None
 
     def observe(self, quote):
         if quote.get("event") != "quote" or quote.get("decision_ready") is not True:
@@ -36,9 +37,12 @@ class MT5BrokerClock:
             return False
         if received_ns == self._received_ns or broker_ms == self._broker_ms:
             return True
-        if rounded == self._candidate:
+        if self._candidate != rounded or received_ns - self._received_ns > MAX_AGE_NS:
+            self._candidate = rounded
+            self._interval_start_ms = broker_ms
+            self._offset_ms = None
+        else:
             self._offset_ms = rounded
-        self._candidate = rounded
         self._received_ns = received_ns
         self._broker_ms = broker_ms
         return True
@@ -57,3 +61,10 @@ class MT5BrokerClock:
         if not 0 < utc_ns <= time.time_ns() + MAX_SKEW_MS * 1_000_000:
             raise MT5GatewayError("CLOCK_UNVERIFIED", "MT5 broker time is outside the calibrated UTC clock")
         return utc_ns
+
+
+    def historical_utc_ns(self, broker_ns):
+        self.require_ready()
+        if broker_ns < self._interval_start_ms * 1_000_000:
+            raise MT5GatewayError("CLOCK_UNVERIFIED", "Historical MT5 time predates the calibrated interval")
+        return self.utc_ns(broker_ns)

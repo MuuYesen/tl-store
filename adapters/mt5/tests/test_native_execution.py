@@ -160,3 +160,38 @@ def test_native_output_failure_keeps_confirmed_broker_intent_latched(tmp_path):
             await native_client(config)[0]._connect()
         assert sum(op == "send" for op, _ in calls) == 1
     run_case(tmp_path, scenario, clock_facts=True)
+
+
+def test_native_mass_status_returns_scoped_closed_lifecycle_and_reconnect_rechecks(tmp_path):
+    async def scenario(config, calls):
+        for _ in range(2):
+            client, _ = native_client(config)
+            outputs = observe_native_outputs(client)
+            try:
+                await client._connect()
+                assert [name for name, _ in outputs] == ["_handle_instrument", "generate_account_state"]
+                reports = await client._generate_mass_status(60)
+                assert isinstance(reports, m.ExecutionMassStatus)
+                assert reports.lookback_start is not None and reports.reports_complete
+                assert set(reports.order_reports) == {m.VenueOrderId("77"), m.VenueOrderId("88")}
+                assert {fill.trade_id for rows in reports.fill_reports.values() for fill in rows} == {
+                    m.TradeId("78"), m.TradeId("89"),
+                }
+                assert not reports.position_reports
+            finally:
+                await client._disconnect()
+        assert sum(op == "positions" for op, _ in calls) == 10
+        assert not any(op == "send" for op, _ in calls)
+
+    run_case(tmp_path, scenario, clock_facts=True, close_history=True)
+
+
+def test_native_reconnect_refuses_complete_history_with_unproven_utc_span(tmp_path):
+    async def scenario(config, calls):
+        client, _ = native_client(config)
+        outputs = observe_native_outputs(client)
+        with pytest.raises(MT5GatewayError, match="Historical MT5 time predates"):
+            await client._connect()
+        assert not outputs
+        assert not any(op == "send" for op, _ in calls)
+    run_case(tmp_path, scenario, clock_facts=True, close_history=True, uncalibrated_history=True)

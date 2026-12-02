@@ -1,6 +1,9 @@
 """Official NautilusTrader Python execution client for the MT5 demo market core."""
 
+import asyncio
+from datetime import datetime
 from decimal import Decimal
+import time
 
 from nautilus_trader import model as m
 from nautilus_trader.live.clients import ExecutionClient, ExecutionClientFactory
@@ -9,14 +12,17 @@ from .broker_clock import MT5BrokerClock
 from .execution import DuplicateMT5Intent, MT5ExecutionConfig, MT5MarketExecution
 from .gateway import MT5GatewayError
 from .market_data import number
+from .reconciliation import MT5Reconciler
 
 
 class MT5ExecutionClient(ExecutionClient):
-    def __init__(self, *, options, qualification_only=False, **kwargs):
-        super().__init__(**kwargs)
+    def __init__(self, *, name, options, qualification_only=False, **kwargs):
+        super().__init__(name=name, **kwargs)
+        self._native_client_id = m.ClientId(name)
         self.options = options
         self.qualification_only = qualification_only
         self.transport = None
+        self._reconciler = None
 
     async def _connect(self):
         if self.qualification_only:
@@ -26,17 +32,25 @@ class MT5ExecutionClient(ExecutionClient):
         try:
             await transport.__aenter__()
             self.transport = transport
+            self._reconciler = MT5Reconciler(
+                transport.gateway.request, transport._contracts, self.account_id, self.base_currency,
+                broker_clock.historical_utc_ns, transport.report_client_order_id, self.clock.timestamp_ns,
+            )
+            snapshot, _ = await self._snapshot()
+            if snapshot.positions or any(self._is_open(order) for order in snapshot.orders):
+                raise MT5GatewayError("NOT_FLAT", "MT5 startup history disagrees with a flat account")
             account = self._project_account(transport.gateway.account)
             for contract in transport._contracts.values():
                 self._handle_instrument(contract.instrument)
             self._emit_funds(account)
         except BaseException:
             await transport.__aexit__()
-            self.transport = None
+            self.transport = self._reconciler = None
             raise
 
     async def _disconnect(self):
         transport, self.transport = self.transport, None
+        self._reconciler = None
         if transport is not None:
             await transport.__aexit__()
 
@@ -67,6 +81,88 @@ class MT5ExecutionClient(ExecutionClient):
         if self.transport is None:
             raise MT5GatewayError("DISCONNECTED", "MT5 account is not connected")
         self._emit_funds(self._project_account(await self.transport.gateway.request("account")))
+
+    @staticmethod
+    def _time_ns(value):
+        if type(value) is int and value >= 0:
+            return value
+        if isinstance(value, datetime) and value.tzinfo is not None:
+            return int(value.timestamp() * 1_000_000_000)
+        raise ValueError("MT5 history requires an explicit UTC time bound")
+
+    @staticmethod
+    def _is_open(order):
+        return order.order_status in {
+            m.OrderStatus.SUBMITTED, m.OrderStatus.ACCEPTED, m.OrderStatus.PARTIALLY_FILLED,
+            m.OrderStatus.PENDING_UPDATE, m.OrderStatus.PENDING_CANCEL,
+        }
+
+    async def _snapshot(self, *, start=None, end=None, lookback_mins=None):
+        if self.transport is None or self._reconciler is None:
+            raise MT5GatewayError("DISCONNECTED", "MT5 reconciliation is not connected")
+        end = time.time_ns() if end is None else self._time_ns(end)
+        lookback = 24 * 60 if lookback_mins is None else lookback_mins
+        if type(lookback) is not int or not 0 < lookback <= 30 * 24 * 60:
+            raise ValueError("Invalid bounded MT5 reconciliation lookback")
+        start = max(0, end - lookback * 60_000_000_000) if start is None else self._time_ns(start)
+        if not 0 <= start < end or end - start > 30 * 86_400_000_000_000:
+            raise ValueError("MT5 reconciliation requires at most 30 days of ordered UTC history")
+        start_seconds = start // 1_000_000_000
+        end_seconds = (end + 999_999_999) // 1_000_000_000
+        async with self.transport._lock, asyncio.timeout(self.options.timeout):
+            snapshot = await self._reconciler.snapshot({"start": start_seconds, "end": end_seconds})
+        return snapshot, start
+
+    async def _generate_mass_status(self, lookback_mins):
+        snapshot, start = await self._snapshot(lookback_mins=lookback_mins)
+        status = m.ExecutionMassStatus(self._native_client_id, self.account_id, self.venue,
+                                       self.clock.timestamp_ns())
+        status.add_order_reports(list(snapshot.orders))
+        status.add_fill_reports(list(snapshot.fills))
+        status.add_position_reports(list(snapshot.positions))
+        scoped = status.to_dict()
+        scoped["lookback_start"] = start
+        return m.ExecutionMassStatus.from_dict(scoped)
+
+    @staticmethod
+    def _match_order(order, command):
+        return ((command.venue_order_id is None or order.venue_order_id == command.venue_order_id)
+                and (command.client_order_id is None or order.client_order_id == command.client_order_id)
+                and (command.instrument_id is None or order.instrument_id == command.instrument_id))
+
+    async def _generate_order_status_report(self, command):
+        if command.venue_order_id is None and command.client_order_id is None:
+            raise ValueError("MT5 order report requires an exact order identifier")
+        snapshot, _ = await self._snapshot()
+        return next((order for order in snapshot.orders if self._match_order(order, command)), None)
+
+    async def _generate_order_status_reports(self, command):
+        snapshot, _ = await self._snapshot(start=command.start, end=command.end)
+        return [order for order in snapshot.orders
+                if (command.instrument_id is None or order.instrument_id == command.instrument_id)
+                and (not command.open_only or self._is_open(order))]
+
+    async def _generate_fill_reports(self, command):
+        snapshot, _ = await self._snapshot(start=command.start, end=command.end)
+        start = self._time_ns(command.start) if command.start is not None else 0
+        end = self._time_ns(command.end) if command.end is not None else 2**64 - 1
+        return [fill for fill in snapshot.fills
+                if (command.instrument_id is None or fill.instrument_id == command.instrument_id)
+                and (command.venue_order_id is None or fill.venue_order_id == command.venue_order_id)
+                and start <= fill.ts_event <= end]
+
+    async def _generate_position_status_reports(self, command):
+        snapshot, _ = await self._snapshot(start=command.start, end=command.end)
+        return [position for position in snapshot.positions
+                if command.instrument_id is None or position.instrument_id == command.instrument_id]
+
+    async def _query_order(self, command):
+        if command.venue_order_id is None and command.client_order_id is None:
+            raise ValueError("MT5 order query requires an exact order identifier")
+        snapshot, _ = await self._snapshot()
+        order = next((order for order in snapshot.orders if self._match_order(order, command)), None)
+        if order is not None:
+            self._handle_report(order, [fill for fill in snapshot.fills if fill.venue_order_id == order.venue_order_id])
 
     def _market_options(self, command):
         order = command.order

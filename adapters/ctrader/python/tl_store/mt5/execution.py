@@ -8,7 +8,7 @@ import re
 import sqlite3
 import time
 
-from nautilus_trader.model import AssetClass
+from nautilus_trader.model import AssetClass, ClientOrderId
 
 from .gateway import GatewayProfile, MT5Gateway, MT5GatewayError
 from .market_data import MT5Contract, number
@@ -118,6 +118,11 @@ class MT5MarketExecution:
                 "CREATE UNIQUE INDEX IF NOT EXISTS one_unresolved_market_intent "
                 "ON market_intents (scope) WHERE pending = 1"
             )
+            self._db.execute(
+                "CREATE TABLE IF NOT EXISTS confirmed_order_bindings ("
+                "scope TEXT NOT NULL, venue_ticket INTEGER NOT NULL, client_id TEXT NOT NULL, "
+                "PRIMARY KEY (scope, venue_ticket), UNIQUE (scope, client_id))"
+            )
             self._require_clear()
             await self.gateway.__aenter__()
             account = self.gateway.account
@@ -181,6 +186,30 @@ class MT5MarketExecution:
             "SELECT 1 FROM market_intents WHERE scope = ? AND pending = 1", (self._scope,)
         ).fetchone():
             raise MT5GatewayError("OUTCOME_UNKNOWN", "An unresolved MT5 intent requires broker reconciliation")
+
+    def report_client_order_id(self, row):
+        if row.get("magic") != self.config.magic:
+            return None
+        ticket = positive_id(row["ticket"])
+        match = self._db.execute(
+            "SELECT client_id FROM confirmed_order_bindings WHERE scope = ? AND venue_ticket = ?",
+            (self._scope, ticket),
+        ).fetchone()
+        return ClientOrderId(match[0]) if match else None
+
+    def _settle(self, request_key, client_id, outcome):
+        self._db.execute("BEGIN IMMEDIATE")
+        try:
+            if outcome.order_id is not None:
+                self._db.execute("INSERT INTO confirmed_order_bindings VALUES (?, ?, ?)",
+                                 (self._scope, outcome.order_id, client_id))
+            if self._db.execute("UPDATE market_intents SET pending = 0 WHERE scope = ? AND intent = ?",
+                                (self._scope, request_key)).rowcount != 1:
+                raise RuntimeError("MT5 intent result could not be durably recorded")
+            self._db.execute("COMMIT")
+        except BaseException:
+            self._db.execute("ROLLBACK")
+            raise
 
     def _record(self, request_key):
         try:
@@ -251,9 +280,7 @@ class MT5MarketExecution:
                     outcome = self._normalize_outcome(outcome, before_send)
                 if on_confirmed is not None:
                     on_confirmed(outcome)
-                if self._db.execute("UPDATE market_intents SET pending = 0 WHERE scope = ? AND intent = ?",
-                                    (self._scope, request_key)).rowcount != 1:
-                    raise RuntimeError("MT5 intent result could not be durably recorded")
+                self._settle(request_key, client_id, outcome)
             except asyncio.CancelledError:
                 await self.gateway.close()
                 raise
