@@ -66,6 +66,28 @@ class GatewayProfile:
             raise ValueError("Exact MT5 symbol names are required")
 
 
+PRIVATE_V4 = tuple(map(ipaddress.ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
+
+
+def private_endpoint(profile):
+    if not isinstance(profile, GatewayProfile):
+        raise TypeError("MT5 gateway profile required")
+    endpoint = urlsplit(profile.endpoint)
+    host = endpoint.hostname
+    if host not in LOCAL_SERVICES:
+        try:
+            address = ipaddress.ip_address(host)
+        except ValueError:
+            raise ValueError("MT5 Store requires an explicit private gateway endpoint") from None
+        if not address.is_loopback and not (address.version == 4 and any(address in net for net in PRIVATE_V4)):
+            raise ValueError("MT5 Store requires an explicit private gateway endpoint")
+    if endpoint.path not in {"", "/"}:
+        raise ValueError("MT5 Store requires a dedicated private gateway listener")
+    if host in {"localhost", "::1"} or (host not in LOCAL_SERVICES and ipaddress.ip_address(host).is_loopback):
+        host = "loopback"
+    return host, endpoint.port or (443 if endpoint.scheme == "wss" else 80)
+
+
 class MT5Gateway:
     def __init__(self, profile, token, *, readonly=True, timeout=10.0):
         if not isinstance(profile, GatewayProfile):
