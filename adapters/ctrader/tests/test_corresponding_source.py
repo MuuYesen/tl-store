@@ -65,7 +65,7 @@ def test_approved_component_source_scope_excludes_tests_history_and_old_alias():
     files = pack.component_source(ROOT)
     assert "adapters/ctrader/python/tl_store/ctrader/account_values.py" in files
     assert "adapters/ctrader/python/tl_store/mt5/store.py" in files
-    assert len(files) == 494
+    assert len(files) == 496
     assert "adapters/ctrader/native/src/lib.rs" in files
     assert all(".git/" not in n and not n.startswith(".github/") for n in files)
     assert not any("/tests/" in n or "lq_adapter_ctrader" in n for n in files)
@@ -76,7 +76,7 @@ def test_recipient_source_manifest_rejects_missing_or_modified_source(tmp_path):
     source = pack.component_source(ROOT)
     source["adapters/ctrader/native/Cargo.lock"] = lock
     members = pack.corresponding_source(pack.DIST_INFO, source, directory)
-    assert pack.verify_corresponding_source(members)["source_files"] == 494
+    assert pack.verify_corresponding_source(members)["source_files"] == 496
     key = next(n for n in members if n.endswith("/native/src/lib.rs"))
     members[key] += b"\nmodified"
     with pytest.raises(ValueError, match="source digest"):
@@ -140,7 +140,7 @@ def test_recipient_extracts_approved_source_and_executable_vendor_without_git(tm
         for name, body in members.items():
             archive.writestr(name, body)
     output = tmp_path / "extracted"
-    assert pack.extract_source(wheel, output)["source_files"] == 494
+    assert pack.extract_source(wheel, output)["source_files"] == 496
     assert not (output / ".git").exists()
     assert (output / "adapters/ctrader/native/src/lib.rs").read_bytes() == source[
         "adapters/ctrader/native/src/lib.rs"
