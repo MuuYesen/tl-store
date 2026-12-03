@@ -24,7 +24,7 @@ DEAL = dict(ticket=78, order=77, symbol="BTCUSD", type=0, entry=0, position_id=9
             volume="0.02", price="61000.00", commission="-0.10", fee="0", time_msc=1001)
 
 
-def run_case(tmp_path, scenario, *, positions=(), replies=None, margin=2, gap_after_send=False, emit_quotes=False, clock_facts=False, close_history=False, uncalibrated_history=False, transactions=()):
+def run_case(tmp_path, scenario, *, positions=(), replies=None, margin=2, gap_after_send=False, emit_quotes=False, clock_facts=False, close_history=False, uncalibrated_history=False, transactions=(), broker=None):
     replies = replies or {}
     calls = []
     broker_offset = 10_800_000 if clock_facts else 0
@@ -65,6 +65,8 @@ def run_case(tmp_path, scenario, *, positions=(), replies=None, margin=2, gap_af
                     data = ([last] if op == "history_orders" else [last_deal]) if close_history else []
                 if "position" in params and close_history:
                     data = [first, last] if op == "history_orders" else [first_deal, last_deal]
+            if broker is not None:
+                data = broker(op, params, data)
             if op == "send":
                 for transaction in transactions:
                     await socket.send(json.dumps(dict(event="transaction", **transaction)))
@@ -98,6 +100,93 @@ def run_case(tmp_path, scenario, *, positions=(), replies=None, margin=2, gap_af
             await scenario(config, calls)
 
     asyncio.run(main())
+
+
+@pytest.mark.parametrize("cancel_reply", [{"retcode": 10009, "order": 77, "deal": 0}, None])
+def test_active_cancel_uses_exact_pending_ticket_and_never_replays(tmp_path, cancel_reply):
+    working = asyncio.Event()
+    canceled = False
+
+    def broker(op, params, default):
+        nonlocal canceled
+        if op == "send":
+            if params["request"]["action"] == 1:
+                return dict(retcode=10008, order=77, deal=0)
+            canceled = True
+            return cancel_reply
+        if op == "orders" and params == {"ticket": 77}:
+            return [dict(ORDER, state=1, comment="C01")]
+        if op == "history_orders" and "ticket" in params:
+            working.set()
+            return [dict(ORDER, state=2, volume_current="0.02")] if canceled else []
+        if op == "deals":
+            return []
+        return default
+
+    async def scenario(config, calls):
+        async with MT5MarketExecution(config) as execution:
+            order = asyncio.create_task(execution.submit("BTCUSD", "BUY", Decimal("0.02"), "IOC", "C01"))
+            await asyncio.wait_for(working.wait(), 1)
+            try:
+                with pytest.raises(ValueError, match="pending"):
+                    await execution.cancel("BTCUSD", "C01", 78)
+                if cancel_reply is None:
+                    with pytest.raises(MT5GatewayError, match="OUTCOME_UNKNOWN"):
+                        await execution.cancel("BTCUSD", "C01", 77)
+                    with pytest.raises(MT5GatewayError, match="OUTCOME_UNKNOWN"):
+                        await order
+                else:
+                    await execution.cancel("BTCUSD", "C01", 77)
+                    assert (await order).status == "CANCELED"
+            finally:
+                if not order.done():
+                    order.cancel()
+                    await asyncio.gather(order, return_exceptions=True)
+            sends = [params for op, params in calls if op == "send"]
+            assert len(sends) == 2
+            assert sends[1] == {
+                "request_key": "mt5-cancel:53092700:123:C01:77",
+                "request": dict(action=8, symbol="BTCUSD", order=77, magic=123, comment="C01"),
+            }
+        if cancel_reply is None:
+            with pytest.raises(MT5GatewayError, match="OUTCOME_UNKNOWN"):
+                async with MT5MarketExecution(config):
+                    pytest.fail("ambiguous cancel must keep original intent latched")
+
+    run_case(tmp_path, scenario, broker=broker)
+
+
+def test_active_cancel_refuses_foreign_live_ticket_and_preserves_fill(tmp_path):
+    working = asyncio.Event()
+    allow_fill = False
+
+    def broker(op, params, default):
+        if op == "send":
+            return dict(retcode=10008, order=77, deal=0)
+        if op == "orders" and params == {"ticket": 77}:
+            return [dict(ORDER, state=1, comment="C01", magic=888)]
+        if op == "history_orders" and "ticket" in params:
+            working.set()
+            return default if allow_fill else []
+        return default
+
+    async def scenario(config, calls):
+        nonlocal allow_fill
+        async with MT5MarketExecution(config) as execution:
+            order = asyncio.create_task(execution.submit("BTCUSD", "BUY", Decimal("0.02"), "IOC", "C01"))
+            try:
+                await asyncio.wait_for(working.wait(), 1)
+                with pytest.raises(ValueError, match="native working order"):
+                    await execution.cancel("BTCUSD", "C01", 77)
+                allow_fill = True
+                assert (await order).status == "FILLED"
+            finally:
+                if not order.done():
+                    order.cancel()
+                    await asyncio.gather(order, return_exceptions=True)
+            assert [params["request"]["action"] for op, params in calls if op == "send"] == [1]
+
+    run_case(tmp_path, scenario, broker=broker)
 
 
 def test_market_open_has_exact_native_facts(tmp_path):

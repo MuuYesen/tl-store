@@ -23,6 +23,8 @@ TERMINAL_STATES = {2: "CANCELED", 4: "FILLED", 5: "REJECTED", 6: "EXPIRED"}
 DEFINITIVE_REFUSALS = frozenset({10004, 10006, 10013, 10014, 10015, 10016, 10017,
                                  10018, 10019, 10020, 10021, 10026, 10027, 10030})
 ACKNOWLEDGED = frozenset({10008, 10009, 10010})
+CANCEL_REFUSALS = DEFINITIVE_REFUSALS | {10023, 10029, 10035}
+WORKING_ORDER_STATES = {1, 3}  # PLACED or PARTIAL
 
 
 @dataclass(frozen=True)
@@ -84,6 +86,10 @@ class _LiveMarketReceipt:
     placed: dict[int, int] = field(default_factory=dict)
     published: bool = False
     changed: asyncio.Event = field(default_factory=asyncio.Event)
+    cancel_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    cancel_sent: bool = False
+    cancel_unknown: bool = False
+    terminal_observed: bool = False
 
     def observe(self, event):
         ticket = event.get("order")
@@ -420,16 +426,21 @@ class MT5MarketExecution:
                 self._live_receipt = receipt
                 reply = await self.gateway.request("send", {"request_key": request_key, "request": request})
                 outcome = await self._confirm(reply, symbol, native_side, lots, position_id, receipt)
-                raw_outcome = None
-                if self.broker_clock is not None:
-                    raw_outcome, outcome = outcome, self._normalize_outcome(outcome, before_send)
-                closed_market = outcome.status == "REJECTED" and outcome.retcode == 10018
-                if closed_market:
-                    self._settle(request_key, client_id, outcome, raw_outcome=raw_outcome)
-                if on_confirmed is not None:
-                    on_confirmed(outcome)
-                if not closed_market:
-                    self._settle(request_key, client_id, outcome, raw_outcome=raw_outcome)
+                receipt.terminal_observed = True
+                async with receipt.cancel_lock:
+                    if receipt.cancel_unknown:
+                        raise MT5GatewayError("OUTCOME_UNKNOWN", "MT5 cancellation has not been reconciled")
+                    self._live_receipt = None
+                    raw_outcome = None
+                    if self.broker_clock is not None:
+                        raw_outcome, outcome = outcome, self._normalize_outcome(outcome, before_send)
+                    closed_market = outcome.status == "REJECTED" and outcome.retcode == 10018
+                    if closed_market:
+                        self._settle(request_key, client_id, outcome, raw_outcome=raw_outcome)
+                    if on_confirmed is not None:
+                        on_confirmed(outcome)
+                    if not closed_market:
+                        self._settle(request_key, client_id, outcome, raw_outcome=raw_outcome)
             except asyncio.CancelledError:
                 await self.gateway.close()
                 raise
@@ -439,6 +450,63 @@ class MT5MarketExecution:
             finally:
                 self._live_receipt = None
             return outcome
+
+    async def cancel(self, symbol, client_id, ticket):
+        """Request removal of the exact live order for the durably pending submission.
+
+        The original submission owns terminal history and fill projection.
+        """
+        receipt = self._live_receipt
+        if receipt is None:
+            raise ValueError("No pending MT5 submission owns this order")
+        async with receipt.cancel_lock:
+            if (self._live_receipt is not receipt or receipt.terminal_observed
+                    or receipt.ticket != positive_id(ticket)
+                    or receipt.symbol != symbol or receipt.client_id != client_id):
+                raise ValueError("Cancellation does not match the pending MT5 submission")
+            if receipt.cancel_sent:
+                raise ValueError("MT5 cancellation was already sent for the pending order")
+            rows = await self.gateway.request("orders", {"ticket": ticket})
+            if (not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict)
+                    or type(rows[0].get("ticket")) is not int or type(rows[0].get("magic")) is not int
+                    or (rows[0].get("ticket"), rows[0].get("symbol"), rows[0].get("magic"),
+                        rows[0].get("comment")) != (ticket, symbol, receipt.magic, client_id)
+                    or type(rows[0].get("state")) is not int
+                    or rows[0]["state"] not in WORKING_ORDER_STATES):
+                raise ValueError("MT5 cancellation requires a matching native working order")
+            if receipt.terminal_observed:
+                raise ValueError("MT5 order is already terminal")
+
+            request = dict(action=8, symbol=symbol, order=ticket, magic=receipt.magic, comment=client_id)
+            request_key = f"mt5-cancel:{self.config.profile.login}:{receipt.magic}:{client_id}:{ticket}"
+            receipt.cancel_sent = True
+            try:
+                reply = await self.gateway.request("send", {"request_key": request_key, "request": request})
+                if (not isinstance(reply, dict) or type(reply.get("retcode")) is not int
+                        or type(reply.get("order", 0)) is not int or reply.get("order", 0) not in (0, ticket)
+                        or type(reply.get("deal", 0)) is not int or reply.get("deal", 0) != 0):
+                    raise ValueError("MT5 returned an invalid cancellation receipt")
+                code = reply["retcode"]
+                if code == 10009:  # TRADE_RETCODE_DONE
+                    receipt.changed.set()
+                    return None
+                if code in CANCEL_REFUSALS:
+                    return f"MT5 refused cancellation ({code})"
+                raise ValueError("MT5 returned an unclassified cancellation result")
+            except MT5GatewayError as error:
+                if error.code in {"EA_UNAVAILABLE", "NOT_SENT", "READ_ONLY"}:
+                    return f"MT5 refused cancellation ({error.code})"
+                receipt.cancel_unknown = True
+                await self.gateway.close()
+                raise MT5GatewayError("OUTCOME_UNKNOWN", "Reconcile the MT5 cancellation before further submission") from error
+            except asyncio.CancelledError:
+                receipt.cancel_unknown = True
+                await self.gateway.close()
+                raise
+            except Exception as error:
+                receipt.cancel_unknown = True
+                await self.gateway.close()
+                raise MT5GatewayError("OUTCOME_UNKNOWN", "Reconcile the MT5 cancellation before further submission") from error
 
     def _live_utc(self, source_ns, before_send):
         if self.broker_clock is None:

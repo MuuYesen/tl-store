@@ -313,6 +313,36 @@ class MT5ExecutionClient(ExecutionClient):
         if outcome.fills and self.transport is not None:
             self._schedule_account_observation()
 
+    async def _cancel_order(self, command):
+        order = self.cache.order(command.client_order_id)
+        venue = command.venue_order_id or self.cache.venue_order_id(command.client_order_id)
+        if (order is None or order.trader_id != command.trader_id
+                or order.strategy_id != command.strategy_id or order.instrument_id != command.instrument_id
+                or command.instrument_id.venue != self.venue or command.params):
+            raise ValueError("MT5 cancellation lacks a matching local order")
+        await self._cancel_owned_order(order, venue)
+
+    async def _cancel_owned_order(self, order, venue):
+        if self.transport is None:
+            raise MT5GatewayError("DISCONNECTED", "MT5 execution is not connected")
+        try:
+            if venue is None or order.venue_order_id not in (None, venue):
+                raise ValueError("MT5 cancellation lacks an exact venue ticket")
+            reason = await self.transport.cancel(order.instrument_id.symbol.value,
+                                                 str(order.client_order_id), int(str(venue)))
+        except ValueError as error:
+            reason = str(error)
+        if reason is not None:
+            self.generate_order_cancel_rejected(order, venue, reason, self.clock.timestamp_ns())
+
+    async def _cancel_all_orders(self, command):
+        if command.params or command.instrument_id.venue != self.venue:
+            raise ValueError("MT5 cancel-all requires an exact instrument scope")
+        for order in self.cache.orders_open(venue=self.venue, instrument_id=command.instrument_id):
+            if (order.trader_id == command.trader_id and order.strategy_id == command.strategy_id
+                    and command.order_side in (None, m.OrderSide.NO_ORDER_SIDE, order.side)):
+                await self._cancel_owned_order(order, order.venue_order_id)
+
     def _publish_outcome(self, order, symbol, outcome, *, placed):
         if outcome.status == "REJECTED":
             stamp = outcome.time_ns if outcome.time_ns is not None else self.clock.timestamp_ns()

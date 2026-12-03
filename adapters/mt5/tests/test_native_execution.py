@@ -8,7 +8,7 @@ from nautilus_trader.common import Cache, Clock, OrderFactory
 from nautilus_trader.config import ExecutionClientConfig
 from nautilus_trader.live.clients import ExecutionClient, ExecutionClientFactory
 
-from test_execution import run_case, DEAL, FIXTURE_STAMP_MS
+from test_execution import run_case, DEAL, FIXTURE_STAMP_MS, ORDER
 from tl_store.mt5.gateway import MT5GatewayError
 from tl_store.mt5.native_execution import MT5ExecutionClientFactory
 
@@ -30,7 +30,7 @@ def observe_native_outputs(client):
     outputs = []
     for name in ("_handle_instrument", "generate_account_state", "generate_order_denied",
                  "generate_order_submitted", "generate_order_accepted", "generate_order_filled",
-                 "generate_order_rejected", "generate_order_canceled"):
+                 "generate_order_rejected", "generate_order_canceled", "generate_order_cancel_rejected"):
         setattr(client, name, lambda *args, output=name: outputs.append((output, args)))
     return outputs
 
@@ -40,6 +40,55 @@ def buy(factory, order_id):
                            m.Quantity.from_str("0.02"), time_in_force=m.TimeInForce.IOC,
                            client_order_id=m.ClientOrderId(order_id))
     return SimpleNamespace(order=order, position_id=None, params=None)
+
+
+def test_native_cancel_reads_broker_history_and_projects_partial_fill_before_cancel(tmp_path):
+    working = asyncio.Event()
+    canceled = False
+
+    def broker(op, params, default):
+        nonlocal canceled
+        if op == "send":
+            if params["request"]["action"] == 1:
+                return dict(retcode=10008, order=77, deal=0)
+            canceled = True
+            return dict(retcode=10009, order=77, deal=0)
+        if op == "orders" and params == {"ticket": 77}:
+            return [dict(ORDER, state=3, comment="C01")]
+        if op == "history_orders" and "ticket" in params:
+            working.set()
+            return [dict(default[0], state=2, volume_current="0.01")] if canceled else []
+        if op == "deals" and "order" in params:
+            return [dict(default[0], volume="0.01")] if canceled else []
+        return default
+
+    async def scenario(config, calls):
+        client, orders = native_client(config)
+        outputs = observe_native_outputs(client)
+        submit = buy(orders, "C01")
+        order = submit.order
+        venue = m.VenueOrderId("77")
+        client.cache = SimpleNamespace(order=lambda _: order, venue_order_id=lambda _: venue)
+        cancel = SimpleNamespace(trader_id=order.trader_id, strategy_id=order.strategy_id,
+                                 instrument_id=order.instrument_id, client_order_id=order.client_order_id,
+                                 venue_order_id=None, params=None)
+        await client._connect()
+        task = asyncio.create_task(client._submit_order(submit))
+        try:
+            await asyncio.wait_for(working.wait(), 1)
+            await client._cancel_order(cancel)
+            await task
+            names = [name for name, _ in outputs]
+            assert names.index("generate_order_filled") < names.index("generate_order_canceled")
+            assert "generate_order_cancel_rejected" not in names
+            assert [params["request"]["action"] for op, params in calls if op == "send"] == [1, 8]
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            await client._disconnect()
+
+    run_case(tmp_path, scenario, clock_facts=True, broker=broker)
 
 
 def test_factory_publishes_real_native_fill_from_broker_facts_and_normalizes_time(tmp_path):
