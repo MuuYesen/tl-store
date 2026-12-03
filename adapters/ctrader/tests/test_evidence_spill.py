@@ -179,7 +179,18 @@ def test_late_report_for_spilled_order_replays_or_fails_closed():
             c._replay_spilled(1, record, report(1, side=m.OrderSide.SELL), [deal_row(1, 10)])
 
 
-def test_total_bound_and_reconnect_reset_match_memory_semantics():
+METHODS += ("_reset_snapshot_evidence", "evidence_spill_health")
+
+
+def reconnect(c, snapshot):
+    """The evidence steps of CTraderExecutionClient._connect, in order."""
+    c._open_evidence_spill()
+    c._bind_evidence()
+    c._reset_snapshot_evidence()
+    c._load_evidence_snapshot(snapshot)
+
+
+def test_total_bound_and_reconnect_match_memory_semantics():
     with tempfile.TemporaryDirectory() as directory:
         c, reference = client(directory, bound=10), client(None, bound=10)
         for oid in range(1, 30):
@@ -190,11 +201,56 @@ def test_total_bound_and_reconnect_reset_match_memory_semantics():
         assert "C1" not in c._local and "C1" not in reference._local
         spilled_before = c._spill.count()
         deals_before = c._spilled_deals
-        c._open_evidence_spill()
-        c._bind_evidence()
+        for client_ in (c, reference):
+            reconnect(client_, {"orders": [], "deals": [], "close_bindings": {}})
         assert c._spill.count() == spilled_before
         assert c._spilled_deals == deals_before
+        # The baseline reset of snapshot-derived maps still happens on reconnect.
         assert len(c._orders.hot) == 0
+
+
+@pytest.mark.parametrize("spill", [False, True])
+def test_reconnect_keeps_fill_dedupe_gates_for_hot_and_spilled_orders(spill):
+    with tempfile.TemporaryDirectory() as directory:
+        c = client(directory if spill else None, hot=4, batch=2)
+        for oid in range(1, 21):
+            admit(c, oid, deals=2 if oid % 4 == 0 else 1)
+        hot_oid = 20
+        assert (not spill) or 1 not in c._orders.hot
+        snapshot = {"orders": [order_row(o) for o in (1, hot_oid)],
+                    "deals": [deal_row(1, 10), deal_row(hot_oid, hot_oid * 10), deal_row(hot_oid, hot_oid * 10 + 1)],
+                    "close_bindings": {}}
+        reconnect(c, snapshot)
+        for oid in (1, hot_oid):
+            cid = f"C{oid}"
+            assert (oid, oid * 10) in c._filled, "fill gate lost on reconnect"
+            assert cid in c._accepted, "accepted gate lost on reconnect"
+            assert c._terminal.get(oid) == m.OrderStatus.FILLED
+        assert f"C{hot_oid}" in c._local.hot
+        assert "C1" in c._local  # spilled admission is still known
+        assert (c._local.get("C1") is None) == spill
+        # a second reconnect with identical replay changes nothing
+        gates = (sorted(c._filled.hot), sorted(c._accepted.hot))
+        reconnect(c, snapshot)
+        assert (sorted(c._filled.hot), sorted(c._accepted.hot)) == gates
+
+
+def test_crash_after_commit_before_hot_drop_loses_nothing_and_does_not_double_count(tmp_path):
+    first = client(str(tmp_path), hot=2, batch=1)
+    for oid in range(1, 9):
+        admit(first, oid)
+    # Simulate a crash between the durable commit and the in-memory drop: the record is
+    # committed while the hot copy is still present.
+    committed = [oid for oid in range(1, 9) if oid not in first._orders.hot]
+    assert committed
+    record = first._spill.record(committed[0])
+    first._orders.hot[committed[0]] = record["order"]
+    first._spill.store.close()
+    first._spill.store = None
+    second = client(str(tmp_path), hot=2, batch=1)
+    assert second._spill.count() == len(committed)
+    assert (committed[0], committed[0] * 10) in second._filled
+    assert second._spill.record(committed[0])["order"] == record["order"]
 
 
 def test_new_process_reopens_spill_without_resetting_acknowledged_records():
@@ -379,3 +435,78 @@ def test_spilled_adapter_retention_is_flat_while_plain_history_grows_per_order()
     print(f"ADAPTER_KIB_PER_ORDER spill={slope:.3f} plain={baseline:.3f}")
     assert baseline > 1.0
     assert slope < 0.25, slope
+
+
+def test_budget_exhausted_keeps_every_read_and_recovers_when_space_returns(tmp_path, caplog):
+    c = client(str(tmp_path), hot=2, batch=1, max_bytes=12 * 1024)
+    reference = client(None)
+    with caplog.at_level("ERROR"):
+        for oid in range(1, 61):
+            admit(c, oid)
+            admit(reference, oid)
+    health = c.evidence_spill_health()
+    assert health["state"] == "degraded" and health["error"]
+    assert len([r for r in caplog.records if "SPILL_DEGRADED" in r.getMessage()]) == 1
+    # Nothing was lost while degraded: reads and reconcile views equal plain memory history.
+    assert view(c, range(1, 62)) == view(reference, range(1, 62))
+    assert sorted(c._orders) == sorted(reference._orders)
+    assert c._evidence_totals() == reference._evidence_totals()
+    c._spill.store.max_bytes = 64 * 1024 * 1024
+    admit(c, 100)
+    assert c.evidence_spill_health()["state"] == "ok"
+    assert view(c, range(1, 62)) == view(reference, range(1, 62))
+
+
+def test_freed_pages_do_not_count_against_the_budget(tmp_path):
+    store = DurableHistory(str(tmp_path / "h.sqlite"), identity="x", max_bytes=256 * 1024)
+    payload = {"blob": "x" * 2000}
+    for round_ in range(6):  # repeated fill/delete cycles far exceed the budget in total bytes
+        store.put_many([("order", f"{round_}-{n}", payload, ()) for n in range(40)])
+        store.delete("order", [f"{round_}-{n}" for n in range(40)])
+    assert store.size_bytes() < 256 * 1024
+    store.put_many([("order", "after", payload, ())])
+    store.close()
+
+
+def test_reopen_verification_and_counts_stream_without_materializing_the_table(tmp_path):
+    first = client(str(tmp_path), hot=2, batch=1)
+    for oid in range(1, 40):
+        admit(first, oid, deals=2 if oid % 3 == 0 else 1)
+    deals = first._spilled_deals
+    first._spill.store.close()
+    first._spill.store = None
+    store = DurableHistory(first._spill.store and "" or str(tmp_path / "execution-evidence-123.sqlite"),
+                           identity="ctrader-execution-evidence:123")
+    real = store._db.execute
+    fetches = []
+
+    class Spy:
+        def __init__(self, cursor):
+            self.cursor = cursor
+
+        def fetchall(self):
+            rows = self.cursor.fetchall()
+            fetches.append(len(rows))
+            return rows
+
+        def __getattr__(self, name):
+            return getattr(self.cursor, name)
+
+        def __iter__(self):
+            return iter(self.cursor)
+
+    class Db:
+        def __getattr__(self, name):
+            return getattr(store._db_real, name)
+
+        def execute(self, *args):
+            return Spy(real(*args))
+
+    store._db_real, store._db = store._db, Db()
+    probe = SimpleNamespace(_verify_spill_store=None)
+    verify = MethodType(CTraderExecutionClient._verify_spill_store, probe)
+    verify(store)
+    assert MethodType(CTraderExecutionClient._count_spilled_deals, probe)(store) == deals
+    assert max(fetches) <= 256, fetches
+    store._db = store._db_real
+    store.close()

@@ -57,7 +57,16 @@ class EvidenceSpill:
     def spilled_orders(self):
         if self.store is None:
             return []
-        return [int(key) for key, _ in self.store.items(ORDER)]
+        return (int(key) for key in self.store.keys(ORDER))
+
+    def spilled_records(self):
+        """Stream (order id, record) pairs one page at a time."""
+        if self.store is None:
+            return iter(())
+        return ((int(key), record) for key, record in self.store.items(ORDER))
+
+    def deal_count(self):
+        return 0 if self.store is None else self.store.alias_count(DEAL)
 
     def count(self):
         return 0 if self.store is None else self.store.count(ORDER)
@@ -66,11 +75,12 @@ class EvidenceSpill:
 class SpillMap(MutableMapping):
     """Hot dict plus read-through to acknowledged order records."""
 
-    def __init__(self, spill, read, keys):
+    def __init__(self, spill, read, keys, count=None):
         self.hot = {}
         self.spill = spill
         self._read = read
         self._keys = keys
+        self._count = count
 
     def _spilled(self, key):
         if self.spill.store is None:
@@ -98,14 +108,19 @@ class SpillMap(MutableMapping):
         return self.hot.pop(key, *default)
 
     def _spilled_keys(self):
-        return [] if self.spill.store is None else [k for k in self._keys() if k not in self.hot]
+        if self.spill.store is None:
+            return iter(())
+        return (k for k in self._keys() if k not in self.hot)
 
     def __iter__(self):
         yield from self._spilled_keys()
         yield from list(self.hot)
 
     def __len__(self):
-        return len(self.hot) + len(self._spilled_keys())
+        if self._count is not None and self.spill.store is not None:
+            # A spilled order is never also hot, so the SQL count is exact.
+            return len(self.hot) + self._count()
+        return len(self.hot) + sum(1 for _ in self._spilled_keys())
 
 
 class SpillSet(MutableSet):
@@ -164,25 +179,25 @@ def evidence_maps(spill):
         return getattr(m.OrderStatus, record["terminal"])
 
     def deal_keys():
-        return [int(did) for oid in spill.spilled_orders() for did in spill.record(oid)["deals"]]
+        return (int(did) for _, record in spill.spilled_records() for did in record["deals"])
 
     def filled_keys():
-        return [(oid, did) for oid in spill.spilled_orders() for did in spill.record(oid)["filled"]]
+        return ((oid, did) for oid, record in spill.spilled_records() for did in record["filled"])
 
     def terminal_keys():
-        return [oid for oid in spill.spilled_orders() if spill.record(oid)["terminal"] is not None]
+        return (oid for oid, record in spill.spilled_records() if record["terminal"] is not None)
 
     def venue_keys():
-        return [oid for oid in spill.spilled_orders() if spill.record(oid).get("venue_client") is not None]
+        return (oid for oid, record in spill.spilled_records() if record.get("venue_client") is not None)
 
     def accepted(cid):
         oid = spill.order_for_cid(cid)
         return oid is not None and bool(spill.record(oid).get("accepted"))
 
     return dict(
-        orders=SpillMap(spill, lambda oid: field(oid, "order"), spill.spilled_orders),
-        deals=SpillMap(spill, deal, deal_keys),
-        deals_by_order=SpillMap(spill, deals_by_order, spill.spilled_orders),
+        orders=SpillMap(spill, lambda oid: field(oid, "order"), spill.spilled_orders, spill.count),
+        deals=SpillMap(spill, deal, deal_keys, spill.deal_count),
+        deals_by_order=SpillMap(spill, deals_by_order, spill.spilled_orders, spill.count),
         filled=SpillMap(spill, filled, filled_keys),
         terminal=SpillMap(spill, terminal, terminal_keys),
         venue_clients=SpillMap(spill, lambda oid: field(oid, "venue_client"), venue_keys),

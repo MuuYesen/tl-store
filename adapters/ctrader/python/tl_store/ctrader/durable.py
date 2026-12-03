@@ -91,8 +91,10 @@ class DurableHistory:
 
     def size_bytes(self):
         self._check()
-        pages, size = (self._db.execute(f"PRAGMA {name}").fetchone()[0] for name in ("page_count", "page_size"))
-        return pages * size
+        pages, free, size = (self._db.execute(f"PRAGMA {name}").fetchone()[0]
+                             for name in ("page_count", "freelist_count", "page_size"))
+        # Freed pages are reused by later inserts, so they do not count against the budget.
+        return (pages - free) * size
 
     def put(self, ns, key, value, *, aliases=()):
         """Commit one record and its aliases; return only after acknowledgement."""
@@ -140,11 +142,37 @@ class DurableHistory:
         self._check()
         return self._db.execute("SELECT COUNT(*) FROM records WHERE ns=?", (ns,)).fetchone()[0]
 
-    def items(self, ns):
-        """Acknowledged records in acknowledgement order."""
+    def items(self, ns, page=256):
+        """Acknowledged records in acknowledgement order, read one page at a time."""
         self._check()
-        for key, text in self._db.execute("SELECT key,value FROM records WHERE ns=? ORDER BY seq", (ns,)).fetchall():
-            yield key, json.loads(text)
+        last = 0
+        while True:
+            rows = self._db.execute(
+                "SELECT key,seq,value FROM records WHERE ns=? AND seq>? ORDER BY seq LIMIT ?", (ns, last, page)
+            ).fetchall()
+            if not rows:
+                return
+            for key, seq, text in rows:
+                yield key, json.loads(text)
+            last = rows[-1][1]
+
+    def keys(self, ns, page=1024):
+        """Acknowledged keys in acknowledgement order without decoding payloads."""
+        self._check()
+        last = 0
+        while True:
+            rows = self._db.execute(
+                "SELECT key,seq FROM records WHERE ns=? AND seq>? ORDER BY seq LIMIT ?", (ns, last, page)
+            ).fetchall()
+            if not rows:
+                return
+            for key, _ in rows:
+                yield key
+            last = rows[-1][1]
+
+    def alias_count(self, ns):
+        self._check()
+        return self._db.execute("SELECT COUNT(*) FROM aliases WHERE ns=?", (ns,)).fetchone()[0]
 
     def seq_keys(self, ns):
         """Acknowledged keys in acknowledgement order without decoding payloads."""

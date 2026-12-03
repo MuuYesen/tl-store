@@ -65,7 +65,24 @@ class CTraderExecutionClient(ExecutionClient):
         self._pending_recovery = set()
 
     def _bind_evidence(self):
+        """Bind the maps to the current spill store, carrying every hot entry over.
+
+        Reconnects must keep the hot dedupe state (`_filled`, `_accepted`, `_terminal`,
+        `_local`); only a different spill store (first open) rebinds the maps.
+        """
+        if getattr(self, "_bound_spill", None) is self._spill:
+            return
         maps = evidence_maps(self._spill)
+        names = ("orders", "deals", "deals_by_order", "venue_clients", "accepted", "filled", "terminal")
+        old = {name: getattr(self, "_" + name, None) for name in names}
+        for name in names:
+            previous = old[name]
+            if previous is not None:
+                maps[name].hot.update(previous.hot) if hasattr(maps[name].hot, "update") else maps[name].hot.update(previous.hot)
+        local = LocalOrders(self._spill)
+        previous_local = getattr(self, "_local", None)
+        if previous_local is not None:
+            local.hot.update(previous_local.hot)
         self._orders = maps["orders"]
         self._deals = maps["deals"]
         self._deals_by_order = maps["deals_by_order"]
@@ -73,10 +90,17 @@ class CTraderExecutionClient(ExecutionClient):
         self._accepted = maps["accepted"]
         self._filled = maps["filled"]
         self._terminal = maps["terminal"]
-        self._local = LocalOrders(self._spill)
+        self._local = local
+        self._bound_spill = self._spill
+
+    def _reset_snapshot_evidence(self):
+        """Match the baseline: a connect replaces the snapshot-derived hot maps only."""
+        for name in ("_orders", "_deals", "_deals_by_order", "_venue_clients"):
+            getattr(self, name).hot.clear()
 
     def _count_spilled_deals(self, store):
-        return sum(len(record.get("deals", {})) for _, record in store.items(ORDER))
+        # Verified aliases map one-to-one onto stored deals; no record is decoded.
+        return store.alias_count(DEAL)
 
     def _verify_spill_store(self, store):
         """Reject reopen when acknowledged records or aliases are not self-consistent."""
@@ -213,6 +237,7 @@ class CTraderExecutionClient(ExecutionClient):
                 raise ValueError("Commission evidence/account mismatch")
             self._open_evidence_spill()
             self._bind_evidence()
+            self._reset_snapshot_evidence()
             self._load_evidence_snapshot(snapshot)
             self._positions = {
                 integer(r["positionId"]): r
@@ -588,6 +613,14 @@ class CTraderExecutionClient(ExecutionClient):
         self._terminal_rows[oid] = (row, terminal)
         return terminal
 
+    def evidence_spill_health(self):
+        """Read-only state for monitors: bounded unless `degraded` is true."""
+        spill = self._spill
+        if spill.store is None:
+            return dict(state="disabled")
+        return dict(state="degraded" if spill.error else "ok", error=spill.error,
+                    hot_orders=len(self._orders.hot), spilled_orders=spill.count())
+
     def _evidence_totals(self):
         # A spilled order is never also hot: an exact late replay removes its
         # transient copy and any new fact fails closed before projection.
@@ -627,8 +660,9 @@ class CTraderExecutionClient(ExecutionClient):
 
     def _spill_terminal(self):
         spill = self._spill
-        if spill.store is None or spill.error is not None:
+        if spill.store is None:
             return
+        # A failed write is not sticky: the next call retries (freed pages count as free).
         # Keep canceled, expired and rejected orders on the native path. Their
         # terminal status alone does not prove that execution evidence is complete.
         terminal = [oid for oid in self._orders.hot
@@ -651,12 +685,21 @@ class CTraderExecutionClient(ExecutionClient):
             spill.store.put_many(records)
         except DurabilityUnavailable as error:
             # Nothing was acknowledged: keep every record hot (previous behavior).
+            # Memory is no longer bounded while this lasts, so say so loudly, once per episode.
+            if spill.error is None:
+                import logging
+
+                logging.getLogger(__name__).error(
+                    "EXECUTION_EVIDENCE_SPILL_DEGRADED reason=%s hot_orders=%d spilled_orders=%d; "
+                    "evidence is retained in memory until the store accepts writes again",
+                    error, len(self._orders.hot), spill.count())
             spill.error = str(error)
+            return
+        if spill.error is not None:
             import logging
 
-            logging.getLogger(__name__).warning(
-                "Execution evidence spill unavailable (%s); retaining evidence in memory", spill.error)
-            return
+            logging.getLogger(__name__).warning("EXECUTION_EVIDENCE_SPILL_RECOVERED")
+            spill.error = None
         spill.forget_cache()
         for oid, (_, _, record, _) in zip(chosen, records):
             self._spilled_deals += len(record["deals"])
