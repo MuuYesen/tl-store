@@ -1,0 +1,175 @@
+import asyncio
+import json
+
+import pytest
+from websockets.asyncio.server import serve
+
+from tl_store.mt5.gateway import GatewayProfile, MT5Gateway, MT5GatewayError
+
+
+TOKEN = "test-bearer-not-a-real-credential"
+PROFILE = GatewayProfile("ws://127.0.0.1:18421", 53092700, "ICMarketsSC-Demo", True, ("BTCUSD",))
+
+
+def run_gateway_test(handler, scenario):
+    async def test():
+        async with serve(handler, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            profile = GatewayProfile(f"ws://127.0.0.1:{port}", PROFILE.login, PROFILE.server,
+                                     PROFILE.demo, PROFILE.symbols)
+            await scenario(profile)
+    asyncio.run(test())
+
+
+async def respond(ws, data):
+    request = json.loads(await ws.recv())
+    await ws.send(json.dumps({"id": request["id"], "ok": True, "data": data}))
+    return request
+
+
+def test_read_only_gateway_checks_identity_and_keeps_quote_order():
+    async def handler(ws):
+        assert ws.request.headers["Authorization"] == f"Bearer {TOKEN}"
+        request = await respond(ws, {"connected": True, "account_login": PROFILE.login,
+                                     "account_server": PROFILE.server, "protocol_version": 1,
+                                     "session": "gateway-1", "read_only": True})
+        assert request["op"] == "hello"
+        await respond(ws, {"login": PROFILE.login, "server": PROFILE.server, "trade_mode": 0})
+        await respond(ws, [{"name": "BTCUSD", "digits": 2}])
+        event = {"event": "quote", "symbol": "BTCUSD", "bid": "10", "ask": "11", "time_msc": 17}
+        await ws.send(json.dumps(event))
+        request = await respond(ws, {"symbols": ["BTCUSD"], "execution": False,
+                                     "active_ea_symbols": ["BTCUSD"]})
+        assert request["op"] == "subscribe"
+        await ws.wait_closed()
+
+    async def scenario(profile):
+        async with MT5Gateway(profile, TOKEN, readonly=True) as gateway:
+            assert gateway.instruments["BTCUSD"]["digits"] == 2
+            await gateway.subscribe("BTCUSD")
+            assert (await gateway.next_event())["bid"] == "10"
+            with pytest.raises(ValueError, match="read-only"):
+                await gateway.request("send")
+
+    run_gateway_test(handler, scenario)
+
+
+def test_rejects_live_account_for_demo_profile():
+    async def handler(ws):
+        await respond(ws, {"connected": True, "account_login": PROFILE.login,
+                           "account_server": PROFILE.server, "protocol_version": 1,
+                           "session": "gateway-1", "read_only": True})
+        await respond(ws, {"login": PROFILE.login, "server": PROFILE.server, "trade_mode": 2})
+
+    async def scenario(profile):
+        with pytest.raises(MT5GatewayError, match="account mode"):
+            async with MT5Gateway(profile, TOKEN, readonly=True):
+                pytest.fail("live account became active")
+    run_gateway_test(handler, scenario)
+
+
+def test_plain_websockets_require_private_transport():
+    with pytest.raises(ValueError, match="private"):
+        GatewayProfile("ws://public.example.org:18812", 7, "Broker-Demo", True, ("BTCUSD",))
+    with pytest.raises(ValueError, match="private"):
+        GatewayProfile("ws://user:pass@127.0.0.1:18812", 7, "Broker-Demo", True, ("BTCUSD",))
+
+
+def test_send_timeout_is_unknown_and_retires_session():
+    async def handler(ws):
+        await respond(ws, {"connected": True, "account_login": PROFILE.login,
+                           "account_server": PROFILE.server, "protocol_version": 1,
+                           "session": "gateway-1", "read_only": False, "trade_allowed": True})
+        await respond(ws, {"login": PROFILE.login, "server": PROFILE.server, "trade_mode": 0})
+        await respond(ws, [{"name": "BTCUSD"}])
+        request = json.loads(await ws.recv())
+        assert request["op"] == "send"
+        await ws.wait_closed()
+
+    async def scenario(profile):
+        async with MT5Gateway(profile, TOKEN, readonly=False, timeout=.12) as gateway:
+            with pytest.raises(MT5GatewayError, match="OUTCOME_UNKNOWN"):
+                await gateway.request("send", {"request_key": "reconcile-first"})
+            with pytest.raises(MT5GatewayError, match="DISCONNECTED"):
+                await gateway.request("ping")
+    run_gateway_test(handler, scenario)
+
+
+def test_collector_history_is_bounded_and_filters_to_the_exact_symbol():
+    from tl_store.mt5 import MT5ReadOnlyCollector, MT5ReadOnlyConfig
+
+    async def handler(ws):
+        await respond(ws, {"connected": True, "account_login": PROFILE.login,
+                           "account_server": PROFILE.server, "protocol_version": 1,
+                           "session": "gateway-1", "read_only": True})
+        await respond(ws, {"login": PROFILE.login, "server": PROFILE.server, "trade_mode": 0})
+        await respond(ws, [{"name": "BTCUSD"}])
+        req = await respond(ws, [{"symbol": "BTCUSD", "ticket": 1}, {"symbol": "XAUUSD", "ticket": 2}])
+        assert req["params"] == {"symbol": "BTCUSD", "start": 1, "end": 20}
+        await ws.wait_closed()
+
+    async def scenario(profile):
+        async with MT5ReadOnlyCollector(MT5ReadOnlyConfig(profile, TOKEN)) as collector:
+            with pytest.raises(ValueError, match="31 days"):
+                await collector.history("deals", "BTCUSD", 1, 32 * 86400)
+            with pytest.raises(ValueError, match="outside"):
+                await collector.history("deals", "XAUUSD", 1, 20)
+            assert await collector.history("deals", "BTCUSD", 1, 20) == [{"symbol": "BTCUSD", "ticket": 1}]
+
+    run_gateway_test(handler, scenario)
+
+
+@pytest.mark.parametrize("readonly, explicit_gap", [(True, True), (False, True), (True, False)])
+def test_active_strategy_stream_loss_notifies_once(readonly, explicit_gap):
+    async def handler(ws):
+        await respond(ws, {"connected": True, "account_login": PROFILE.login,
+                           "account_server": PROFILE.server, "protocol_version": 1,
+                           "session": "gateway-1", "read_only": readonly, "trade_allowed": True})
+        await respond(ws, {"login": PROFILE.login, "server": PROFILE.server, "trade_mode": 0})
+        await respond(ws, [{"name": "BTCUSD"}])
+        await respond(ws, {"symbols": ["BTCUSD"], "execution": not readonly,
+                           "active_ea_symbols": ["BTCUSD"]})
+        if explicit_gap:
+            await ws.send(json.dumps({"event": "gap", "symbol": "BTCUSD", "session": "old"}))
+            await ws.wait_closed()
+        else:
+            await ws.close()
+
+    async def scenario(profile):
+        calls = []
+        async with MT5Gateway(profile, TOKEN, readonly=readonly) as gateway:
+            gateway.watch_stream_loss(lambda: calls.append("lost"))
+            await gateway.subscribe("BTCUSD", execution=not readonly)
+            with pytest.raises(MT5GatewayError, match="DISCONNECTED"):
+                await gateway.next_event()
+        assert calls == ["lost"]
+
+    run_gateway_test(handler, scenario)
+
+
+def test_read_only_depth_subscription_preserves_full_snapshot_and_gap():
+    snapshot = {"event": "depth", "symbol": "BTCUSD", "session": "depth-1",
+                "sequence": 1, "levels": [], "gateway_received_ns": 234}
+    gap = {"event": "depth_gap", "symbol": "BTCUSD", "session": "depth-1",
+           "gateway_received_ns": 345}
+
+    async def handler(ws):
+        await respond(ws, {"connected": True, "account_login": PROFILE.login,
+                           "account_server": PROFILE.server, "protocol_version": 1,
+                           "session": "gateway-1", "read_only": True})
+        await respond(ws, {"login": PROFILE.login, "server": PROFILE.server, "trade_mode": 0})
+        await respond(ws, [{"name": "BTCUSD", "ticks_bookdepth": 20}])
+        request = await respond(ws, {"symbols": ["BTCUSD"], "depth": True})
+        assert request["op"] == "subscribe_depth"
+        assert request["params"] == {"symbols": ["BTCUSD"]}
+        for event in (snapshot, gap):
+            await ws.send(json.dumps(event))
+        await ws.wait_closed()
+
+    async def scenario(profile):
+        async with MT5Gateway(profile, TOKEN) as gateway:
+            await gateway.subscribe_depth("BTCUSD")
+            assert await gateway.next_event() == snapshot
+            assert await gateway.next_event() == gap
+
+    run_gateway_test(handler, scenario)

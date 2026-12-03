@@ -3,20 +3,33 @@
 import argparse
 import base64
 import csv
+from configparser import ConfigParser
 import hashlib
 import io
 import json
+import re
+import tomllib
 from pathlib import Path
 from zipfile import ZipFile
 
-from finalize_wheel import KIT, archive_name, verify_corresponding_source
+from finalize_wheel import DIST_INFO, KIT, SOURCE_FILE_COUNT, VERSION, archive_name, component_source, verify_corresponding_source
 
 ROOT = Path(__file__).resolve().parents[1]
 COMPONENT = ROOT / "adapters/ctrader"
+ENTRY_POINT_GROUP = "tradelearn.store_adapters"
+ENTRY_POINTS = {
+    "ctrader": "tl_store.ctrader:build_adapter",
+    "mt5": "tl_store.mt5:build_adapter",
+}
 FORBIDDEN = (".local-backups/", "/Users/", "交易系统/", "monitor_core")
 
 
 def check_source():
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
+    if project.get("entry-points", {}).get(ENTRY_POINT_GROUP) != ENTRY_POINTS:
+        raise ValueError("Store adapter discovery manifest differs")
+    if len(component_source(ROOT)) != SOURCE_FILE_COUNT:
+        raise ValueError("recipient component source closure differs")
     count = 0
     for path in COMPONENT.rglob("*"):
         if path.is_symlink():
@@ -53,6 +66,13 @@ def check_native_privacy(body):
                          + "; fingerprint=" + hashlib.sha256(context).hexdigest())
 
 
+def check_entry_points(body):
+    parser = ConfigParser(interpolation=None)
+    parser.read_string(body)
+    if parser.sections() != [ENTRY_POINT_GROUP] or dict(parser[ENTRY_POINT_GROUP]) != ENTRY_POINTS:
+        raise ValueError("wheel Store adapter discovery differs")
+
+
 def check_wheel(path):
     with ZipFile(path) as archive:
         names = archive.namelist()
@@ -80,7 +100,14 @@ def check_wheel(path):
         metadata = archive.read(
             next(n for n in names if n.endswith(".dist-info/METADATA"))
         ).decode()
+        assert [line for line in metadata.splitlines() if line.startswith("Version: ")] == [f"Version: {VERSION}"]
         assert "Name: tl-store" in metadata
+        check_entry_points(archive.read(DIST_INFO + "/entry_points.txt").decode())
+        assert "Provides-Extra: mt5" in metadata
+        assert any(
+            re.fullmatch(r"""Requires-Dist: websockets[^;]*;\s*extra\s*==\s*(['"])mt5\1""", line)
+            for line in metadata.splitlines()
+        )
         assert "License-Expression: LGPL-3.0-only" in metadata
         assert "nautilus" in metadata and "2.0.0rc7" in metadata
         verify_corresponding_source(
