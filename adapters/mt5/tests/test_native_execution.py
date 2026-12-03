@@ -51,8 +51,7 @@ def test_factory_publishes_real_native_fill_from_broker_facts_and_normalizes_tim
             await client._submit_order(buy(orders, "C01"))
             names = [name for name, _ in outputs]
             assert names == ["_handle_instrument", "generate_account_state", "generate_order_submitted",
-                             "generate_order_accepted", "generate_order_filled"]
-            assert outputs[-2][1][-1] == (FIXTURE_STAMP_MS - 1) * 1_000_000
+                             "generate_order_filled"]
             event = outputs[-1][1]
             assert event[1:4] == (m.VenueOrderId("77"), m.PositionId("999"), m.TradeId("78"))
             assert event[4].as_decimal() == Decimal("0.02")
@@ -153,7 +152,7 @@ def test_native_output_failure_keeps_confirmed_broker_intent_latched(tmp_path):
             await client._connect()
             with pytest.raises(MT5GatewayError, match="OUTCOME_UNKNOWN"):
                 await client._submit_order(buy(orders, "C01"))
-            assert outputs[-1][0] == "generate_order_accepted"
+            assert outputs[-1][0] == "generate_order_submitted"
         finally:
             await client._disconnect()
         with pytest.raises(MT5GatewayError, match="OUTCOME_UNKNOWN"):
@@ -231,3 +230,25 @@ def test_recovered_native_position_uses_persisted_fill_time_and_identity(tmp_pat
             await client._disconnect()
 
     run_case(tmp_path, scenario, replies=replies, clock_facts=True)
+
+
+@pytest.mark.parametrize(("state", "ticket", "accepted"), [(0, 77, False), (1, 77, True), (1, 99, False)])
+def test_placed_transaction_is_independent_of_terminal_polling(tmp_path, state, ticket, accepted):
+    observed = []
+
+    async def scenario(config, calls):
+        client, orders = native_client(config)
+        outputs = observe_native_outputs(client)
+        client.generate_order_accepted = lambda *args: observed.append(
+            (args[-1], ("deals", {"order": 77}) in calls))
+        try:
+            await client._connect()
+            await client._submit_order(buy(orders, "C01"))
+            assert observed == ([((FIXTURE_STAMP_MS - 1) * 1_000_000, False)] if accepted else [])
+            assert outputs[-1][0] == "generate_order_filled"
+        finally:
+            await client._disconnect()
+
+    event = dict(symbol="BTCUSD", order=ticket, transaction_type=1, order_state=state,
+                 client_order_id="C01", magic=123, time_setup_msc=FIXTURE_STAMP_MS + 10_800_000 - 1)
+    run_case(tmp_path, scenario, clock_facts=True, transactions=[event])

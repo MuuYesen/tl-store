@@ -6,6 +6,7 @@ from decimal import Decimal
 import time
 
 from nautilus_trader import model as m
+from nautilus_trader.core import UUID4
 from nautilus_trader.live.clients import ExecutionClient, ExecutionClientFactory
 
 from .broker_clock import MT5BrokerClock
@@ -207,12 +208,20 @@ class MT5ExecutionClient(ExecutionClient):
         if self.transport is None:
             raise MT5GatewayError("DISCONNECTED", "MT5 execution is not connected")
         order = command.order
+        placed = False
+
+        def publish_placed(ticket, stamp):
+            nonlocal placed
+            self.generate_order_accepted(order, m.VenueOrderId(str(ticket)), stamp)
+            placed = True
+
         try:
             symbol, side, quantity, tif, position_id = self._market_options(command)
             await self.transport.submit(
                 symbol, side, quantity, tif, str(order.client_order_id),
                 position_id=position_id, on_submitted=lambda: self.generate_order_submitted(order),
-                on_confirmed=lambda outcome: self._publish_outcome(order, symbol, outcome),
+                on_placed=publish_placed,
+                on_confirmed=lambda outcome: self._publish_outcome(order, symbol, outcome, placed=placed),
             )
         except DuplicateMT5Intent:
             raise
@@ -220,14 +229,21 @@ class MT5ExecutionClient(ExecutionClient):
             self.generate_order_denied(order, str(error))
             return
 
-    def _publish_outcome(self, order, symbol, outcome):
+    def _publish_outcome(self, order, symbol, outcome, *, placed):
         if outcome.status == "REJECTED":
             stamp = outcome.time_ns if outcome.time_ns is not None else self.clock.timestamp_ns()
             self.generate_order_rejected(order, f"MT5 rejected the order ({outcome.retcode or 'history'})",
                                          stamp, False)
             return
         venue_order = m.VenueOrderId(str(outcome.order_id))
-        self.generate_order_accepted(order, venue_order, outcome.accepted_ns)
+        if not placed and outcome.status == "EXPIRED" and not outcome.fills:
+            # Nautilus cannot apply Expired directly to Submitted. A recovery
+            # transition enables terminal state without qualifying as an ack.
+            self._handle_event(m.OrderAccepted(
+                order.trader_id, order.strategy_id, order.instrument_id, order.client_order_id,
+                venue_order, self.account_id, UUID4(), outcome.accepted_ns,
+                self.clock.timestamp_ns(), True,
+            ))
         instrument = self.transport._contracts[symbol].instrument
         for fill in outcome.fills:
             qty = m.Quantity.from_str(format(fill.quantity, f".{instrument.size_precision}f"))

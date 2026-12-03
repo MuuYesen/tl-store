@@ -74,6 +74,44 @@ class MT5MarketOutcome:
     accepted_ns: int | None = None
 
 
+@dataclass
+class _LiveMarketReceipt:
+    symbol: str
+    client_id: str
+    magic: int
+    on_placed: Callable
+    ticket: int | None = None
+    placed: dict[int, int] = field(default_factory=dict)
+    published: bool = False
+    changed: asyncio.Event = field(default_factory=asyncio.Event)
+
+    def observe(self, event):
+        ticket = event.get("order")
+        if (event.get("symbol") != self.symbol or type(ticket) is not int or ticket <= 0
+                or (self.ticket is not None and ticket != self.ticket)):
+            return
+        if (event.get("transaction_type") in (0, 1)  # ORDER_ADD or ORDER_UPDATE
+                and type(event.get("transaction_type")) is int
+                and type(event.get("order_state")) is int and event["order_state"] == 1
+                and event.get("client_order_id") == self.client_id
+                and type(event.get("magic")) is int and event["magic"] == self.magic):
+            stamp = event.get("time_setup_msc")
+            if type(stamp) is int and 0 < stamp < 2**64 // 1_000_000:
+                broker_ns = timestamp(stamp)
+                if len(self.placed) < 8 or ticket in self.placed or ticket == self.ticket:
+                    previous = self.placed.setdefault(ticket, broker_ns)
+                    if previous != broker_ns:
+                        raise MT5GatewayError("CLOCK_CONFLICT", "MT5 order placement clock changed")
+                    self.publish_placed()
+        if ticket == self.ticket:
+            self.changed.set()
+
+    def publish_placed(self):
+        if not self.published and self.ticket in self.placed:
+            self.on_placed(self.ticket, self.placed[self.ticket])
+            self.published = True
+
+
 class DuplicateMT5Intent(ValueError):
     """The client ID already exists in the persistent intent journal."""
 
@@ -106,6 +144,7 @@ class MT5MarketExecution:
         self._position_times = {}
         self._contracts = {}
         self._events = None
+        self._live_receipt = None
 
     async def __aenter__(self):
         path = self.config.intent_path
@@ -184,16 +223,18 @@ class MT5MarketExecution:
                 self._db = None
 
     async def _drain_events(self):
-        # Targeted broker queries provide the outcome. Keep subscription traffic drained
-        # so quote batches cannot starve order responses or grow the execution queue.
+        # Native placement and changed-state signals are scoped to the one
+        # pending intent. Targeted broker queries still authorize terminal fills.
         try:
             while True:
                 event = await self.gateway.next_event()
+                if event.get("event") == "transaction" and self._live_receipt is not None:
+                    self._live_receipt.observe(event)
                 if self.broker_clock is not None:
                     self.broker_clock.observe(event)
                     if self.broker_clock.ready:
                         self._clock_ready.set()
-        except MT5GatewayError as error:
+        except Exception as error:
             self._clock_error = error
             self._clock_ready.set()
             await self.gateway.close()
@@ -342,7 +383,7 @@ class MT5MarketExecution:
         return positive_id(pos.get("ticket"))
 
     async def submit(self, symbol, side, quantity, tif, client_id, *, position_id=None,
-                     on_submitted=None, on_confirmed=None):
+                     on_submitted=None, on_placed=None, on_confirmed=None):
         if (not isinstance(client_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,31}", client_id)
                 or side not in SIDES or tif not in FILLINGS):
             raise ValueError("Exact client order ID, market side and IOC/FOK required")
@@ -371,8 +412,14 @@ class MT5MarketExecution:
                 if on_submitted is not None:
                     on_submitted()
                 before_send = time.time_ns()
+                def publish_placed(ticket, broker_ns):
+                    if on_placed is not None:
+                        on_placed(ticket, self._live_utc(broker_ns, before_send))
+
+                receipt = _LiveMarketReceipt(symbol, client_id, self.config.magic, publish_placed)
+                self._live_receipt = receipt
                 reply = await self.gateway.request("send", {"request_key": request_key, "request": request})
-                outcome = await self._confirm(reply, symbol, native_side, lots, position_id)
+                outcome = await self._confirm(reply, symbol, native_side, lots, position_id, receipt)
                 raw_outcome = None
                 if self.broker_clock is not None:
                     raw_outcome, outcome = outcome, self._normalize_outcome(outcome, before_send)
@@ -389,14 +436,21 @@ class MT5MarketExecution:
             except Exception as error:
                 await self.gateway.close()
                 raise MT5GatewayError("OUTCOME_UNKNOWN", "Reconcile broker tickets before further submission") from error
+            finally:
+                self._live_receipt = None
             return outcome
+
+    def _live_utc(self, source_ns, before_send):
+        if self.broker_clock is None:
+            return source_ns
+        stamp = self.broker_clock.utc_ns(source_ns)
+        if stamp < before_send - 30_000_000_000:
+            raise MT5GatewayError("STALE_BROKER_FACT", "Order or deal predates the submitted intent")
+        return stamp
 
     def _normalize_outcome(self, outcome, before_send):
         def to_utc(source_ns):
-            stamp = self.broker_clock.utc_ns(source_ns)
-            if stamp < before_send - 30_000_000_000:
-                raise MT5GatewayError("STALE_BROKER_FACT", "Order or deal predates the submitted intent")
-            return stamp
+            return self._live_utc(source_ns, before_send)
 
         if outcome.time_ns is None:
             return outcome
@@ -404,7 +458,7 @@ class MT5MarketExecution:
                        accepted_ns=to_utc(outcome.accepted_ns),
                        fills=tuple(replace(fill, time_ns=to_utc(fill.time_ns)) for fill in outcome.fills))
 
-    async def _confirm(self, ack, symbol, side, lots, position_id):
+    async def _confirm(self, ack, symbol, side, lots, position_id, receipt):
         if not isinstance(ack, dict) or type(ack.get("retcode")) is not int:
             raise ValueError("Unknown MT5 submission response")
         code = ack["retcode"]
@@ -413,18 +467,29 @@ class MT5MarketExecution:
         if code not in ACKNOWLEDGED:
             raise ValueError("Unclassified MT5 submission response")
         ticket = positive_id(ack.get("order"))
+        receipt.ticket = ticket
+        receipt.publish_placed()
         try:
             async with asyncio.timeout(self.config.confirmation_timeout):
                 while True:
-                    order = await self.gateway.request("history_orders", {"ticket": ticket})
-                    deals = await self.gateway.request("deals", {"order": ticket})
-                    outcome = self._authoritative(ticket, symbol, side, lots, position_id, order, deals)
+                    receipt.changed.clear()
+                    # Both reads are keyed by the acknowledged ticket. Issue
+                    # them together without adding a WebSocket round trip.
+                    async with asyncio.TaskGroup() as queries:
+                        order = queries.create_task(self.gateway.request("history_orders", {"ticket": ticket}))
+                        deals = queries.create_task(self.gateway.request("deals", {"order": ticket}))
+                    outcome = self._authoritative(ticket, symbol, side, lots, position_id, order.result(), deals.result())
                     if outcome is not None:
+                        if receipt.published and receipt.placed[ticket] != outcome.accepted_ns:
+                            raise MT5GatewayError("CLOCK_CONFLICT", "MT5 placement and history clocks differ")
                         expected_deal = ack.get("deal", 0)
                         if expected_deal and expected_deal not in {fill.trade_id for fill in outcome.fills}:
                             raise ValueError("Acknowledged deal is missing from authoritative fills")
                         return outcome
-                    await asyncio.sleep(.05)
+                    try:
+                        await asyncio.wait_for(receipt.changed.wait(), .05)
+                    except TimeoutError:
+                        pass  # A missing notification cannot suppress authoritative reconciliation.
         except TimeoutError:
             raise ValueError("MT5 terminal order and deal facts did not arrive") from None
 

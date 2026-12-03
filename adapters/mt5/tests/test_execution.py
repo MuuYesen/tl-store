@@ -24,7 +24,7 @@ DEAL = dict(ticket=78, order=77, symbol="BTCUSD", type=0, entry=0, position_id=9
             volume="0.02", price="61000.00", commission="-0.10", fee="0", time_msc=1001)
 
 
-def run_case(tmp_path, scenario, *, positions=(), replies=None, margin=2, gap_after_send=False, emit_quotes=False, clock_facts=False, close_history=False, uncalibrated_history=False):
+def run_case(tmp_path, scenario, *, positions=(), replies=None, margin=2, gap_after_send=False, emit_quotes=False, clock_facts=False, close_history=False, uncalibrated_history=False, transactions=()):
     replies = replies or {}
     calls = []
     broker_offset = 10_800_000 if clock_facts else 0
@@ -65,6 +65,9 @@ def run_case(tmp_path, scenario, *, positions=(), replies=None, margin=2, gap_af
                     data = ([last] if op == "history_orders" else [last_deal]) if close_history else []
                 if "position" in params and close_history:
                     data = [first, last] if op == "history_orders" else [first_deal, last_deal]
+            if op == "send":
+                for transaction in transactions:
+                    await socket.send(json.dumps(dict(event="transaction", **transaction)))
             if op == "send" and gap_after_send:
                 await socket.send(json.dumps({"event": "gap", "symbol": "BTCUSD"}))
             if data is None:
