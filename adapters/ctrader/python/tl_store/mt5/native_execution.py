@@ -81,14 +81,50 @@ class MT5ExecutionClient(ExecutionClient):
         mt5 = {"equity": str(equity), "margin": str(margin), "margin_free": str(free)}
         return balance, {"mt5_funds": mt5}
 
-    def _emit_funds(self, account):
+    def _emit_funds(self, account, *, source_ns=None):
         balance, raw = account
-        self.generate_account_state([balance], [], True, self.clock.timestamp_ns(), raw)
+        if source_ns is None:
+            source_ns = self.clock.timestamp_ns()
+        self.generate_account_state([balance], [], True, source_ns, raw)
 
     async def _query_account(self, command):
         if self.transport is None:
             raise MT5GatewayError("DISCONNECTED", "MT5 account is not connected")
-        self._emit_funds(self._project_account(await self.transport.gateway.request("account")))
+        gateway = self.transport.gateway
+        account = await gateway.request("account")
+        observed_ns = self.clock.timestamp_ns()
+        funds = self._project_account(account)
+        try:
+            async with asyncio.timeout(3):
+                positions = await gateway.request("positions")
+            proof = self._open_position_evidence(gateway, account, observed_ns, positions)
+        except (MT5GatewayError, TimeoutError, KeyError, TypeError, ValueError):
+            proof = None
+        if proof is not None:
+            funds[1]["mt5_open_positions"] = proof
+        self._emit_funds(funds, source_ns=observed_ns)
+
+    def _open_position_evidence(self, gateway, account, observed_ns, positions):
+        # A successful native positions_get with no arguments covers the account.
+        if not isinstance(positions, list) or len(positions) > 128:
+            return None
+        rows = []
+        for item in positions:
+            symbol = item["symbol"]
+            spec = gateway.instruments.get(symbol)
+            if spec is None:
+                return None
+            rows.append({
+                "identifier": item["identifier"], "symbol": symbol, "type": item["type"],
+                "volume": str(number(item["volume"])), "price_open": str(number(item["price_open"])),
+                "contract_size": str(number(spec["trade_contract_size"])),
+                "profit_currency": spec["currency_profit"],
+            })
+        return {
+            "schema_version": 1, "scope": "full_account", "account_id": account["login"],
+            "server": account["server"], "currency": account["currency"], "account_ts_ns": observed_ns,
+            "positions_ts_ns": self.clock.timestamp_ns(), "positions": rows,
+        }
 
     @staticmethod
     def _time_ns(value):

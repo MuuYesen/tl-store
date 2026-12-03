@@ -252,3 +252,22 @@ def test_placed_transaction_is_independent_of_terminal_polling(tmp_path, state, 
     event = dict(symbol="BTCUSD", order=ticket, transaction_type=1, order_state=state,
                  client_order_id="C01", magic=123, time_setup_msc=FIXTURE_STAMP_MS + 10_800_000 - 1)
     run_case(tmp_path, scenario, clock_facts=True, transactions=[event])
+
+
+def test_account_query_preserves_unfiltered_native_positions(tmp_path):
+    async def scenario(config, calls):
+        client, _ = native_client(config)
+        outputs = observe_native_outputs(client)
+        try:
+            await client._connect()
+            before = len(calls)
+            await client._query_account(None)
+            assert calls[before:] == [('account', {}), ('positions', {})]
+            proof = outputs[-1][1][-1]['mt5_open_positions']
+            assert proof['scope'] == 'full_account'
+            assert proof['account_id'] == 53092700
+            assert proof['account_ts_ns'] <= proof['positions_ts_ns']
+            assert proof['positions'] == []
+        finally:
+            await client._disconnect()
+    run_case(tmp_path, scenario, clock_facts=True)
