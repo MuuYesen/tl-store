@@ -5,6 +5,7 @@ import uuid
 from decimal import Decimal
 from nautilus_trader import model as m
 from nautilus_trader.live.clients import ExecutionClient
+from .evidence import CID, DEAL, ORDER, EvidenceSpill, LocalOrders, evidence_maps
 from .provider import integer, load_contracts
 from .reports import (
     EvidencePending,
@@ -53,19 +54,159 @@ class CTraderExecutionClient(ExecutionClient):
         self.transport = None
         self.contracts = {}
         self._tasks = []
-        self._orders = {}
-        self._deals = {}
-        self._deals_by_order = {}
         self._positions = {}
-        self._venue_clients = {}
-        self._local = {}
-        self._accepted = set()
-        self._filled = {}
-        self._terminal = {}
+        self._terminal_rows = {}
+        self._spill = EvidenceSpill(None, hot_terminal=1, batch=1)
+        self._spilled_deals = 0
+        self._bind_evidence()
         self._projection = asyncio.Lock()
         self._account = None
         self._ready = False
         self._pending_recovery = set()
+
+    def _bind_evidence(self):
+        """Bind the maps to the current spill store, carrying every hot entry over.
+
+        Reconnects must keep the hot dedupe state (`_filled`, `_accepted`, `_terminal`,
+        `_local`); only a different spill store (first open) rebinds the maps.
+        """
+        if getattr(self, "_bound_spill", None) is self._spill:
+            return
+        maps = evidence_maps(self._spill)
+        names = ("orders", "deals", "deals_by_order", "venue_clients", "accepted", "filled", "terminal")
+        old = {name: getattr(self, "_" + name, None) for name in names}
+        for name in names:
+            previous = old[name]
+            if previous is not None:
+                maps[name].hot.update(previous.hot)
+        local = LocalOrders(self._spill)
+        previous_local = getattr(self, "_local", None)
+        if previous_local is not None:
+            local.hot.update(previous_local.hot)
+        self._orders = maps["orders"]
+        self._deals = maps["deals"]
+        self._deals_by_order = maps["deals_by_order"]
+        self._venue_clients = maps["venue_clients"]
+        self._accepted = maps["accepted"]
+        self._filled = maps["filled"]
+        self._terminal = maps["terminal"]
+        self._local = local
+        self._bound_spill = self._spill
+
+    def _reset_snapshot_evidence(self):
+        """Match the baseline: a connect replaces the snapshot-derived hot maps only."""
+        for name in ("_orders", "_deals", "_deals_by_order", "_venue_clients"):
+            getattr(self, name).hot.clear()
+
+    def _count_spilled_deals(self, store):
+        # Verified aliases map one-to-one onto stored deals; no record is decoded.
+        return store.alias_count(DEAL)
+
+    def _verify_spill_store(self, store):
+        """Reject reopen when acknowledged records or aliases are not self-consistent."""
+        required = ("order", "deals", "filled")
+        for key, record in store.items(ORDER):
+            if type(record) is not dict:
+                raise ValueError("spill record must be a mapping")
+            for name in required:
+                if name not in record:
+                    raise ValueError(f"spill record missing {name}")
+            if type(record["deals"]) is not dict:
+                raise ValueError("spill deals must be a mapping")
+            for did in record["filled"]:
+                if str(did) not in record["deals"]:
+                    raise ValueError("spill filled deal absent from deals map")
+            cid = record.get("cid")
+            if cid:
+                if store.resolve(CID, cid) != key:
+                    raise ValueError("spill cid alias missing or conflicting")
+            for did in record["deals"]:
+                if store.resolve(DEAL, did) != key:
+                    raise ValueError("spill deal alias missing or conflicting")
+        for alias, key in store.aliases(DEAL):
+            record = store.get(ORDER, key)
+            if record is None or str(alias) not in record.get("deals", {}):
+                raise ValueError("spill deal alias conflict")
+        for alias, key in store.aliases(CID):
+            record = store.get(ORDER, key)
+            if record is None or record.get("cid") != alias:
+                raise ValueError("spill cid alias conflict")
+
+    def _open_evidence_spill(self):
+        """Open or reuse the spill store; never clear an existing acknowledged file."""
+        directory = getattr(self.options, "evidence_spill_dir", None)
+        if directory is None:
+            return
+        if self._spill.store is not None:
+            self._spill.forget_cache()
+            self._spill.error = None
+            return
+        from pathlib import Path
+        from .durable import DurableHistory
+
+        path = Path(directory) / f"execution-evidence-{self.options.expected_login}.sqlite"
+        identity = f"ctrader-execution-evidence:{self.options.expected_login}"
+        existed = path.is_file() and path.stat().st_size > 0
+        store = DurableHistory(
+            path,
+            identity=identity,
+            max_bytes=self.options.evidence_spill_max_bytes,
+        )
+        self._spill = EvidenceSpill(
+            store,
+            hot_terminal=self.options.evidence_hot_terminal,
+            batch=self.options.evidence_spill_batch,
+        )
+        if not existed:
+            store.reset([ORDER, DEAL, CID])
+            self._spilled_deals = 0
+        else:
+            try:
+                self._verify_spill_store(store)
+            except ValueError as error:
+                store.close()
+                self._spill = EvidenceSpill(
+                    None,
+                    hot_terminal=self.options.evidence_hot_terminal,
+                    batch=self.options.evidence_spill_batch,
+                )
+                raise RuntimeError(
+                    "execution evidence store failed reopen verification"
+                ) from error
+            self._spilled_deals = self._count_spilled_deals(store)
+        self._spill.forget_cache()
+        self._spill.error = None
+
+    def _load_evidence_snapshot(self, snapshot):
+        """Bind the authenticated snapshot without shadowing durable history."""
+        cold = self._spill.record
+        for oid, cid in snapshot.get("close_bindings", {}).items():
+            oid = int(oid)
+            saved = cold(oid)
+            if saved is None:
+                self._venue_clients[oid] = cid
+            elif saved["cid"] != cid:
+                raise ValueError("Broker snapshot conflicts with cold client binding")
+        for raw in snapshot["orders"]:
+            oid = integer(raw["orderId"])
+            saved = cold(oid)
+            if saved is None:
+                self._orders[oid] = raw
+            elif raw != saved["order"] and decode("order", raw) != decode("order", saved["order"]):
+                raise ValueError("Broker snapshot conflicts with cold order")
+        for raw in snapshot["deals"]:
+            oid, did = integer(raw["orderId"]), integer(raw["dealId"])
+            saved = cold(oid)
+            if saved is None:
+                if self._spill.order_for_deal(did) is not None:
+                    raise ValueError("Broker snapshot conflicts with cold deal binding")
+                self._deals[did] = raw
+                self._deals_by_order.hot.setdefault(oid, {})[did] = raw
+            else:
+                previous = saved["deals"].get(str(did))
+                if previous is None or (previous != raw and decode("deal", previous) != decode("deal", raw)):
+                    raise ValueError("Broker snapshot conflicts with cold deal")
+        self._terminal_rows = {}
 
     async def _connect(self):
         try:
@@ -94,14 +235,10 @@ class CTraderExecutionClient(ExecutionClient):
                 or e.deposit_asset_id != integer(account["depositAssetId"])
             ):
                 raise ValueError("Commission evidence/account mismatch")
-            self._venue_clients = {
-                int(oid): cid for oid, cid in snapshot.get("close_bindings", {}).items()
-            }
-            self._orders = {integer(r["orderId"]): r for r in snapshot["orders"]}
-            self._deals = {integer(r["dealId"]): r for r in snapshot["deals"]}
-            self._deals_by_order = {}
-            for did, raw in self._deals.items():
-                self._deals_by_order.setdefault(integer(raw["orderId"]), {})[did] = raw
+            self._open_evidence_spill()
+            self._bind_evidence()
+            self._reset_snapshot_evidence()
+            self._load_evidence_snapshot(snapshot)
             self._positions = {
                 integer(r["positionId"]): r
                 for r in snapshot["reconcile"].get("position", [])
@@ -228,7 +365,12 @@ class CTraderExecutionClient(ExecutionClient):
                 if order:
                     oid = integer(order["orderId"])
                     if event.get("local_client_order_id"):
-                        self._venue_clients[oid] = event["local_client_order_id"]
+                        cid = event["local_client_order_id"]
+                        saved = self._spill.record(oid)
+                        if saved is None:
+                            self._venue_clients[oid] = cid
+                        elif saved["cid"] != cid:
+                            raise ValueError("Cold order client order binding conflict")
                     recover = await self._process_execution_payload(oid, payload)
                 if payload.get("position"):
                     p = payload["position"]
@@ -349,14 +491,21 @@ class CTraderExecutionClient(ExecutionClient):
         if prepared is None:
             return
         order, by_id, report = prepared
-        self._orders[oid] = detail["order"]
-        self._deals.update(by_id)
-        self._deals_by_order[oid] = by_id
         raws = list(by_id.values())
+        spilled = self._spill.record(oid)
+        if spilled is None:
+            self._orders[oid] = detail["order"]
+            self._deals.update(by_id)
+            self._deals_by_order[oid] = by_id
         if report is None:
             self._pending_recovery.add(oid)
             if len(self._pending_recovery) > self.options.queue_capacity:
                 raise RuntimeError("Unresolved lifecycle evidence bound exceeded")
+            self._prune_evidence()
+            return
+        if spilled is not None:
+            self._replay_spilled(oid, spilled, report, raws)
+            self._pending_recovery.discard(oid)
             self._prune_evidence()
             return
         self._pending_recovery.discard(oid)
@@ -425,7 +574,9 @@ class CTraderExecutionClient(ExecutionClient):
                 m.LiquiditySide.NO_LIQUIDITY_SIDE,
                 fill.ts_event,
             )
-            self._filled[identity] = deal
+            # Only the identity gates replay; the decoded deal is never read back
+            # and the raw deal stays in _deals, so keep no second copy per fill.
+            self._filled[identity] = None
         terminal = report.order_status in (
             m.OrderStatus.REJECTED,
             m.OrderStatus.CANCELED,
@@ -452,31 +603,171 @@ class CTraderExecutionClient(ExecutionClient):
                 self._terminal[oid] = report.order_status
         self._prune_evidence()
 
+    def _retained_terminal(self, oid, row):
+        # Stored rows are replaced, never mutated, so the canonical status of
+        # one row object is decoded once instead of on every pruning pass.
+        cached = self._terminal_rows.get(oid)
+        if cached is not None and cached[0] is row:
+            return cached[1]
+        terminal = decode("order", row)["order_status"] in (2, 3, 4, 5)
+        self._terminal_rows[oid] = (row, terminal)
+        return terminal
+
+    def evidence_spill_health(self):
+        """Read-only state for monitors: bounded unless `degraded` is true."""
+        spill = self._spill
+        if spill.store is None:
+            return dict(state="disabled")
+        return dict(state="degraded" if spill.error else "ok", error=spill.error,
+                    hot_orders=len(self._orders.hot), spilled_orders=spill.count())
+
+    def _evidence_totals(self):
+        # A spilled order is never also hot: an exact late replay removes its
+        # transient copy and any new fact fails closed before projection.
+        return (len(self._orders.hot) + self._spill.count(),
+                len(self._deals.hot) + self._spilled_deals)
+
+    def _drop_hot(self, oid):
+        cid = self._orders.hot[oid].get("clientOrderId") or self._venue_clients.hot.get(oid)
+        self._venue_clients.hot.pop(oid, None)
+        self._terminal_rows.pop(oid, None)
+        self._orders.hot.pop(oid, None)
+        self._terminal.hot.pop(oid, None)
+        if cid:
+            self._local.hot.pop(cid, None)
+            self._accepted.hot.discard(cid)
+        for did in self._deals_by_order.hot.pop(oid, {}):
+            self._deals.hot.pop(did, None)
+        for key in [key for key in self._filled.hot if key[0] == oid]:
+            del self._filled.hot[key]
+
+    def _spill_record(self, oid):
+        row = self._orders.hot[oid]
+        cid = row.get("clientOrderId") or self._venue_clients.hot.get(oid)
+        local = self._local.hot.get(cid) if cid else None
+        deals = dict(self._deals_by_order.hot.get(oid, {}))
+        terminal = self._terminal.hot.get(oid)
+        return dict(
+            order=row,
+            deals={str(did): raw for did, raw in deals.items()},
+            filled=sorted(did for key_oid, did in self._filled.hot if key_oid == oid),
+            terminal=None if terminal is None else terminal.name,
+            venue_client=self._venue_clients.hot.get(oid),
+            cid=cid,
+            accepted=bool(cid) and cid in self._accepted.hot,
+            admitted=None if local is None else [str(local.instrument_id), local.side.name, str(local.quantity)],
+        )
+
+    def _spill_terminal(self):
+        spill = self._spill
+        if spill.store is None:
+            return
+        # A failed write is not sticky: the next call retries (freed pages count as free).
+        # Keep canceled, expired and rejected orders on the native path. Their
+        # terminal status alone does not prove that execution evidence is complete.
+        terminal = [oid for oid in self._orders.hot
+                    if self._terminal.hot.get(oid) == m.OrderStatus.FILLED
+                    and oid not in self._pending_recovery]
+        excess = len(terminal) - spill.hot_terminal
+        if excess < spill.batch:
+            return
+        chosen = terminal[:excess]
+        records = []
+        for oid in chosen:
+            record = self._spill_record(oid)
+            aliases = [(DEAL, did) for did in record["deals"]]
+            if record["cid"]:
+                aliases.append((CID, record["cid"]))
+            records.append((ORDER, oid, record, aliases))
+        from .durable import DurabilityUnavailable
+
+        try:
+            spill.store.put_many(records)
+        except DurabilityUnavailable as error:
+            # Nothing was acknowledged: keep every record hot (previous behavior).
+            # Memory is no longer bounded while this lasts, so say so loudly, once per episode.
+            if spill.error is None:
+                import logging
+
+                logging.getLogger(__name__).error(
+                    "EXECUTION_EVIDENCE_SPILL_DEGRADED reason=%s hot_orders=%d spilled_orders=%d; "
+                    "evidence is retained in memory until the store accepts writes again",
+                    error, len(self._orders.hot), spill.count())
+            spill.error = str(error)
+            return
+        if spill.error is not None:
+            import logging
+
+            logging.getLogger(__name__).warning("EXECUTION_EVIDENCE_SPILL_RECOVERED")
+            spill.error = None
+        spill.forget_cache()
+        for oid, (_, _, record, _) in zip(chosen, records):
+            self._spilled_deals += len(record["deals"])
+            self._drop_hot(oid)
+        spill.forget_cache()
+
+    def _replay_spilled(self, oid, record, report, raws):
+        """A late report for a spilled order may only repeat acknowledged facts."""
+        if record["cid"] is not None and str(report.client_order_id) != record["cid"]:
+            raise ValueError("Cold order client order binding conflict")
+        admitted = record.get("admitted")
+        if admitted is not None and (
+            admitted[0] != str(report.instrument_id)
+            or admitted[1] != report.order_side.name
+            or admitted[2] != str(report.quantity)
+        ):
+            raise ValueError("Broker execution differs from admitted order")
+        stored_deals = record["deals"]
+        for raw in raws:
+            deal = decode("deal", raw)
+            if deal["deal_status"] not in (2, 3):
+                continue
+            did = str(integer(raw["dealId"]))
+            if did not in stored_deals:
+                raise RuntimeError(
+                    "Late lifecycle change for spilled order requires reconciliation"
+                )
+            if raw != stored_deals[did] and deal != decode("deal", stored_deals[did]):
+                raise ValueError("Conflicting authoritative deal replay")
+        terminal = report.order_status.name in ("REJECTED", "CANCELED", "EXPIRED", "FILLED")
+        if record["terminal"] is not None and terminal and record["terminal"] != report.order_status.name:
+            raise ValueError("Conflicting terminal order state")
+        if record["terminal"] is None and terminal:
+            raise RuntimeError(
+                "Late lifecycle change for spilled order requires reconciliation"
+            )
+        # Exact replay: restore the spilled view instead of the hot copy just written.
+        self._venue_clients.hot.pop(oid, None)
+        if oid in self._orders.hot:
+            self._orders.hot.pop(oid, None)
+            for did in self._deals_by_order.hot.pop(oid, {}):
+                self._deals.hot.pop(did, None)
+            self._terminal_rows.pop(oid, None)
+
     def _prune_evidence(self):
+        self._spill_terminal()
         bound = self.options.max_history_records
-        if len(self._orders) > bound:
+        orders, deals = self._evidence_totals()
+        if orders > bound and self._spill.count():
+            excess = orders - bound
+            oldest = self._spill.store.oldest(ORDER, excess + len(self._pending_recovery))
+            remove = [key for key in oldest if int(key) not in self._pending_recovery][:excess]
+            removed_deals = sum(len(self._spill.record(int(key))["deals"]) for key in remove)
+            self._spill.store.delete(ORDER, remove, alias_namespaces=(DEAL, CID))
+            self._spilled_deals -= removed_deals
+            self._spill.forget_cache()
+            orders, deals = self._evidence_totals()
+        if orders > bound:
             removable = [
                 oid
-                for oid, row in self._orders.items()
-                if decode("order", row)["order_status"] in (2, 3, 4, 5)
+                for oid, row in self._orders.hot.items()
+                if self._retained_terminal(oid, row)
                 and oid not in self._pending_recovery
             ]
-            for oid in removable[: len(self._orders) - bound]:
-                cid = self._orders[oid].get("clientOrderId") or self._venue_clients.get(
-                    oid
-                )
-                self._venue_clients.pop(oid, None)
-                self._orders.pop(oid, None)
-                self._terminal.pop(oid, None)
-                if cid:
-                    self._local.pop(cid, None)
-                    self._accepted.discard(cid)
-                for did in self._deals_by_order.pop(oid, {}):
-                    self._deals.pop(did, None)
-                self._filled = {
-                    key: d for key, d in self._filled.items() if key[0] != oid
-                }
-        if len(self._orders) > bound or len(self._deals) > bound:
+            for oid in removable[: orders - bound]:
+                self._drop_hot(oid)
+            orders, deals = self._evidence_totals()
+        if orders > bound or deals > bound:
             raise RuntimeError(
                 "Active execution evidence exceeds configured memory bound"
             )
@@ -692,6 +983,9 @@ class CTraderExecutionClient(ExecutionClient):
 
     async def _generate_order_status_reports(self, command):
         reports = []
+        deals_by_order = {}
+        for v in self._deals.values():
+            deals_by_order.setdefault(integer(v["orderId"]), []).append(v)
         for raw in self._orders.values():
             d = decode("order", raw)
             if d["symbol_id"] not in self.contracts:
@@ -702,11 +996,7 @@ class CTraderExecutionClient(ExecutionClient):
                 and command.instrument_id != spec.instrument.id
             ):
                 continue
-            deals = [
-                v
-                for v in self._deals.values()
-                if integer(v["orderId"]) == d["order_id"]
-            ]
+            deals = list(deals_by_order.get(d["order_id"], ()))
             reports.append(
                 order_report(
                     raw,

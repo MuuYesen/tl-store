@@ -28,7 +28,7 @@ ROOT = Path(__file__).resolve().parents[1]
 VERSION = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["version"]
 DIST_INFO = f"tl_store-{VERSION}.dist-info"
 KIT = DIST_INFO + "/corresponding-source/"
-SOURCE_FILE_COUNT = 494
+SOURCE_FILE_COUNT = 496
 CONFIG = b'[source.crates-io]\nreplace-with = "vendored-sources"\n[source.vendored-sources]\ndirectory = "vendor"\n'
 REBUILD = b"""Recipient source for tl-store @VERSION@; private Git access is unnecessary.
 Use matching CPython3.13 or3.14, Rust1.97.0, maturin1.13.1 and the ordinary platform compiler.

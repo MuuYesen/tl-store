@@ -121,6 +121,30 @@ def main():
     if platform.system() == 'Linux' or args.target:
         command.extend(['--compatibility', 'manylinux_2_34', '--auditwheel', 'check'])
     subprocess.run(command, env=env, check=True, cwd=component)
+    ic_receipt = (
+        component.parent
+        / "TradeLearn/交易策略/deploy/strategy/ic-btcusd-cfd-dual-ma-1s-v1.0/docker/linux_owned_wheel_builder_receipt.py"
+    )
+    if ic_receipt.is_file():
+        emit = [
+            sys.executable,
+            str(ic_receipt),
+            "--repo-root",
+            str(component),
+            "--out",
+            str(args.out.resolve()),
+            "--distribution",
+            "tl-store",
+            "--wheel-prefix",
+            "tl_store-",
+            "--build-entrypoint",
+            "tools/build_release.py",
+            "--interpreter",
+            interpreter,
+        ]
+        if args.target:
+            emit.extend(["--target", args.target])
+        subprocess.run(emit, check=True)
 
 if __name__ == '__main__':
     main()

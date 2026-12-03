@@ -33,13 +33,15 @@ def build_adapter(config=None, *, account=None, client_id=None, client_secret=No
                   token_state=None, token_role=None, grant_id=None,
                   trader_id=None, strategy_id=None, economics=None, require_flat_on_connect=None,
                   queue_capacity=None, max_history_records=None, history_lookback_ms=None,
-                  request_timeout_ms=None):
+                  request_timeout_ms=None, evidence_spill_dir=None, evidence_hot_terminal=None,
+                  evidence_spill_batch=None, evidence_spill_max_bytes=None):
     """Return versioned assembly data for the one TL NautilusStore; never connect."""
     simple = any(value is not None for value in
                  (account, client_id, client_secret, access_token, refresh_token, practice,
                   token_state, token_role, grant_id, trader_id, strategy_id, economics,
                   require_flat_on_connect, queue_capacity, max_history_records,
-                  history_lookback_ms, request_timeout_ms))
+                  history_lookback_ms, request_timeout_ms, evidence_spill_dir, evidence_hot_terminal,
+                  evidence_spill_batch, evidence_spill_max_bytes))
     if simple:
         if config is not None:
             raise ValueError('simple and native adapter config are mutually exclusive')
@@ -55,7 +57,9 @@ def build_adapter(config=None, *, account=None, client_id=None, client_secret=No
         transport = {name: value for name, value in dict(
             economics=economics, require_flat_on_connect=require_flat_on_connect,
             queue_capacity=queue_capacity, max_history_records=max_history_records,
-            history_lookback_ms=history_lookback_ms, request_timeout_ms=request_timeout_ms).items()
+            history_lookback_ms=history_lookback_ms, request_timeout_ms=request_timeout_ms,
+            evidence_spill_dir=evidence_spill_dir, evidence_hot_terminal=evidence_hot_terminal,
+            evidence_spill_batch=evidence_spill_batch, evidence_spill_max_bytes=evidence_spill_max_bytes).items()
             if value is not None}
         config = CTraderStoreConfig(
             options=CTraderConfig(expected_login=account, symbols=(), credentials=credentials,
