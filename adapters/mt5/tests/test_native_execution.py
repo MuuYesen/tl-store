@@ -471,8 +471,19 @@ def test_account_observation_carries_broker_neutral_v2_block(tmp_path):
             assert total == sum(Decimal(p["volume"]) * Decimal(p["contract_size"]) * Decimal(p["price_open"])
                                 for p in proof["positions"])
             assert all(p["valuation"]["method"] == "open_price" for p in block["positions"])
-            # The broker's base currency is not a quantity unit (CFD base can be the quote currency).
-            assert block["positions"] and all("qty_unit" not in p for p in block["positions"])
         finally:
             await client._disconnect()
+    run_case(tmp_path, scenario, clock_facts=True)
+
+
+def test_position_items_do_not_declare_the_broker_base_currency_as_quantity_unit(tmp_path):
+    async def scenario(config, calls):
+        client, _ = native_client(config)
+        gateway = SimpleNamespace(instruments={"BTCUSD": {"currency_base": "USD"}})
+        proof = {"positions_ts_ns": 7, "positions": [dict(
+            symbol="BTCUSD", contract_size="1", volume="0.01", price_open="60000", type=0, profit_currency="USD")]}
+        block = client._positions_v2(gateway, proof)
+        item, = block["positions"]
+        # The broker base currency (USD on this CFD) is not a quantity unit; the strategy declares its own.
+        assert "qty_unit" not in item and item["qty"] == "0.01" and item["market_value"] == "600.00"
     run_case(tmp_path, scenario, clock_facts=True)
