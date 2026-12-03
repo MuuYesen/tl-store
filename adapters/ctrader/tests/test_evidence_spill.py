@@ -349,3 +349,33 @@ def test_late_cold_deal_ignores_unprojected_wire_metadata(tmp_path):
     assert c._deals[10] == original
     assert 10 not in c._deals.hot
     c._spill.store.close()
+
+
+def _heap_slope(c, first, second, third):
+    """KiB of Python heap retained per admitted order between two later checkpoints."""
+    import gc
+    import tracemalloc
+
+    tracemalloc.start()
+    try:
+        marks = {}
+        for oid in range(1, third + 1):
+            admit(c, oid, deals=1)
+            if oid in (second, third):
+                gc.collect()
+                marks[oid] = tracemalloc.get_traced_memory()[0]
+    finally:
+        tracemalloc.stop()
+    return (marks[third] - marks[second]) / (third - second) / 1024
+
+
+def test_spilled_adapter_retention_is_flat_while_plain_history_grows_per_order():
+    with tempfile.TemporaryDirectory() as directory:
+        spilled = client(directory, hot=64, batch=16)
+        slope = _heap_slope(spilled, 0, 1500, 4500)
+        spilled._spill.store.close()
+    plain = client(None)
+    baseline = _heap_slope(plain, 0, 1500, 4500)
+    print(f"ADAPTER_KIB_PER_ORDER spill={slope:.3f} plain={baseline:.3f}")
+    assert baseline > 1.0
+    assert slope < 0.25, slope
