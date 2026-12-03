@@ -15,6 +15,7 @@ from websockets.exceptions import WebSocketException
 READ_OPERATIONS = frozenset({
     "hello", "account", "symbols", "positions", "orders", "deals",
     "history_orders", "bars", "ping", "subscribe", "unsubscribe",
+    "subscribe_depth", "unsubscribe_depth",
 })
 SYMBOL = re.compile(r"[A-Za-z0-9_+.#-]{1,64}", re.ASCII)
 LOCAL_SERVICES = frozenset({"localhost", "mt5", "mt5-gateway"})
@@ -186,7 +187,7 @@ class MT5Gateway:
                     future = self._pending.get(message["id"])
                     if future is not None and not future.done():
                         future.set_result(message)
-                elif message.get("event") in {"quote", "gap", "transaction"}:
+                elif message.get("event") in {"quote", "gap", "transaction", "depth", "depth_gap"}:
                     if (message["event"] == "gap"
                             and (not self.readonly or self._on_stream_loss is not None)):
                         break  # An opted-in strategy must rebuild after a continuity loss.
@@ -251,6 +252,24 @@ class MT5Gateway:
                 or symbol not in ack.get("active_ea_symbols", []) or ack.get("execution") is not execution):
             await self.close()
             raise MT5GatewayError("EA_UNAVAILABLE", "The exact MT5 symbol has no active EA")
+
+    async def subscribe_depth(self, symbol):
+        """Subscribe to full native depth snapshots on the read-only Collector."""
+        if not self.readonly or symbol not in self.instruments:
+            raise ValueError("Depth requires the exact symbol on the read-only gateway")
+        self._stream_subscribed = True
+        ack = await self.request("subscribe_depth", {"symbols": [symbol]})
+        if not isinstance(ack, dict) or ack.get("symbols") != [symbol] or ack.get("depth") is not True:
+            await self.close()
+            raise MT5GatewayError("PROTOCOL_ERROR", "The exact MT5 depth subscription was not acknowledged")
+
+    async def unsubscribe_depth(self, symbol):
+        if not self.readonly or symbol not in self.instruments:
+            raise ValueError("Depth requires the exact symbol on the read-only gateway")
+        ack = await self.request("unsubscribe_depth", {"symbols": [symbol]})
+        if not isinstance(ack, dict) or ack.get("symbols") != [] or ack.get("depth") is not False:
+            await self.close()
+            raise MT5GatewayError("PROTOCOL_ERROR", "The MT5 depth unsubscription was not acknowledged")
 
     async def next_event(self):
         if self._retired:

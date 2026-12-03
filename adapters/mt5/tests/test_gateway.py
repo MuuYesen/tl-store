@@ -145,3 +145,31 @@ def test_active_strategy_stream_loss_notifies_once(readonly, explicit_gap):
         assert calls == ["lost"]
 
     run_gateway_test(handler, scenario)
+
+
+def test_read_only_depth_subscription_preserves_full_snapshot_and_gap():
+    snapshot = {"event": "depth", "symbol": "BTCUSD", "session": "depth-1",
+                "sequence": 1, "levels": [], "gateway_received_ns": 234}
+    gap = {"event": "depth_gap", "symbol": "BTCUSD", "session": "depth-1",
+           "gateway_received_ns": 345}
+
+    async def handler(ws):
+        await respond(ws, {"connected": True, "account_login": PROFILE.login,
+                           "account_server": PROFILE.server, "protocol_version": 1,
+                           "session": "gateway-1", "read_only": True})
+        await respond(ws, {"login": PROFILE.login, "server": PROFILE.server, "trade_mode": 0})
+        await respond(ws, [{"name": "BTCUSD", "ticks_bookdepth": 20}])
+        request = await respond(ws, {"symbols": ["BTCUSD"], "depth": True})
+        assert request["op"] == "subscribe_depth"
+        assert request["params"] == {"symbols": ["BTCUSD"]}
+        for event in (snapshot, gap):
+            await ws.send(json.dumps(event))
+        await ws.wait_closed()
+
+    async def scenario(profile):
+        async with MT5Gateway(profile, TOKEN) as gateway:
+            await gateway.subscribe_depth("BTCUSD")
+            assert await gateway.next_event() == snapshot
+            assert await gateway.next_event() == gap
+
+    run_gateway_test(handler, scenario)
