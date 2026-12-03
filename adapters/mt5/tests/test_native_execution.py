@@ -444,3 +444,33 @@ def test_account_mismatch_preserves_periodic_error_and_publishes_no_sample(tmp_p
     # Keep the mock's override mapping shared so startup uses the valid account.
     replies["unused"] = None
     run_case(tmp_path, scenario, clock_facts=True, replies=replies)
+
+
+def test_account_observation_carries_broker_neutral_v2_block(tmp_path):
+    async def scenario(config, calls):
+        client, orders = native_client(config)
+        outputs = observe_native_outputs(client)
+        try:
+            await client._connect()
+            startup = outputs[-1][1][-1]["observation_v2"]
+            assert startup["version"] == 2 and startup["positions_complete"] is False
+            assert startup["account_ts_ns"] == outputs[-1][1][-2]
+            await client._submit_order(buy(orders, "C01"))
+            await asyncio.wait_for(client._account_observation_task, timeout=1)
+            raw = outputs[-1][1][-1]
+            block = raw["observation_v2"]
+            funds, proof = raw["mt5_funds"], raw["mt5_open_positions"]
+            # Same sample as the legacy keys, expressed in standard names.
+            assert block["account"]["equity"] == funds["equity"]
+            assert block["account"]["available_margin"] == funds["margin_free"]
+            assert block["account"]["margin_used"] == funds["margin"]
+            assert block["account_ts_ns"] == proof["account_ts_ns"]
+            assert block["positions_complete"] is True and block["positions_method"] == "open_price"
+            assert block["positions_ts_ns"] == proof["positions_ts_ns"]
+            total = sum(Decimal(p["market_value"]) for p in block["positions"])
+            assert total == sum(Decimal(p["volume"]) * Decimal(p["contract_size"]) * Decimal(p["price_open"])
+                                for p in proof["positions"])
+            assert all(p["valuation"]["method"] == "open_price" for p in block["positions"])
+        finally:
+            await client._disconnect()
+    run_case(tmp_path, scenario, clock_facts=True)

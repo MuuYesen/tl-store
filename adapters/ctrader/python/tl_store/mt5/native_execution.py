@@ -93,12 +93,20 @@ class MT5ExecutionClient(ExecutionClient):
                                    m.Money.from_decimal(locked, currency),
                                    m.Money.from_decimal(total - locked, currency))
         mt5 = {"equity": str(equity), "margin": str(margin), "margin_free": str(free)}
-        return balance, {"mt5_funds": mt5}
+        # Broker-neutral account block (generic ACCOUNT_OBSERVATION v2): the same sample in standard
+        # fields so a consumer needs no knowledge of this broker's keys. ``account_ts_ns`` is stamped
+        # by ``_emit_funds`` with the event clock; positions are added by ``_observe_account``.
+        v2 = {"version": 2,
+              "account": {"currency": account["currency"], "equity": str(equity), "available_margin": str(free),
+                          "margin_used": str(margin)},
+              "positions_complete": False}
+        return balance, {"mt5_funds": mt5, "observation_v2": v2}
 
     def _emit_funds(self, account, *, source_ns=None):
         balance, raw = account
         if source_ns is None:
             source_ns = self.clock.timestamp_ns()
+        raw["observation_v2"]["account_ts_ns"] = source_ns
         self.generate_account_state([balance], [], True, source_ns, raw)
 
     async def _query_account(self, command):
@@ -145,8 +153,26 @@ class MT5ExecutionClient(ExecutionClient):
             proof = None
         if proof is not None:
             funds[1]["mt5_open_positions"] = proof
+            funds[1]["observation_v2"].update(self._positions_v2(gateway, proof))
         if not self._account_observation_needed:
             self._emit_funds(funds, source_ns=observed_ns)
+
+    def _positions_v2(self, gateway, proof):
+        """Valued position list of the observation: entry notional per position (open_price)."""
+        items = []
+        for row in proof["positions"]:
+            spec = gateway.instruments[row["symbol"]]
+            size = number(row["contract_size"])
+            quantity = number(row["volume"]) * size
+            price = number(row["price_open"])
+            items.append({
+                "instrument": f"{row['symbol']}.{self.venue}", "side": "BUY" if row["type"] == 0 else "SELL",
+                "qty": format(quantity, "f"), "qty_unit": spec["currency_base"], "avg_price": format(price, "f"),
+                "market_value": format(quantity * price, "f"),
+                "valuation": {"method": "open_price", "ccy": row["profit_currency"], "ts": proof["positions_ts_ns"]},
+            })
+        return {"positions": items, "positions_complete": True,
+                "positions_ts_ns": proof["positions_ts_ns"], "positions_method": "open_price"}
 
     def _open_position_evidence(self, gateway, account, observed_ns, positions):
         # A successful native positions_get with no arguments covers the account.
