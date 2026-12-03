@@ -111,6 +111,30 @@ def test_factory_publishes_real_native_fill_from_broker_facts_and_normalizes_tim
     run_case(tmp_path, scenario, clock_facts=True)
 
 
+def test_native_pre_send_gateway_failure_denies_and_leaves_nothing_in_flight(tmp_path):
+    async def scenario(config, calls):
+        client, orders = native_client(config)
+        outputs = observe_native_outputs(client)
+        try:
+            await client._connect()
+            real = client.transport.broker_clock.require_ready
+
+            def unavailable():
+                raise MT5GatewayError("UNAVAILABLE", "The gateway did not answer the query")
+            client.transport.broker_clock.require_ready = unavailable
+            await client._submit_order(buy(orders, "C01"))
+            assert [name for name, _ in outputs][-1] == "generate_order_denied"
+            assert "generate_order_submitted" not in [name for name, _ in outputs]
+            assert not any(op == "send" for op, _ in calls)
+            client.transport.broker_clock.require_ready = real
+            await client._submit_order(buy(orders, "C02"))
+            assert [name for name, _ in outputs][-1] == "generate_order_filled"
+            assert sum(op == "send" for op, _ in calls) == 1
+        finally:
+            await client._disconnect()
+    run_case(tmp_path, scenario, clock_facts=True)
+
+
 def test_native_unknown_outcome_leaves_submitted_and_latches(tmp_path):
     async def scenario(config, calls):
         client, orders = native_client(config)

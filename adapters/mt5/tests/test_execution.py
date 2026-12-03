@@ -7,7 +7,7 @@ import pytest
 from websockets.asyncio.server import serve
 
 from test_gateway import PROFILE, TOKEN
-from tl_store.mt5.execution import MT5ExecutionConfig, MT5MarketExecution
+from tl_store.mt5.execution import MT5ExecutionConfig, MT5MarketExecution, MT5PreSendError
 from tl_store.mt5.gateway import GatewayProfile, MT5GatewayError
 
 
@@ -72,6 +72,8 @@ def run_case(tmp_path, scenario, *, positions=(), replies=None, margin=2, gap_af
                     await socket.send(json.dumps(dict(event="transaction", **transaction)))
             if op == "send" and gap_after_send:
                 await socket.send(json.dumps({"event": "gap", "symbol": "BTCUSD"}))
+            if data == "SILENT":
+                continue
             if data is None:
                 await socket.wait_closed()
             else:
@@ -222,6 +224,49 @@ def test_close_uses_current_ticket_and_refuses_foreign_or_oversize_orders(tmp_pa
             assert send["request"]["position"] == 4321
             assert send["request"]["type"] == 1
     run_case(tmp_path, scenario, positions=positions,
+             replies={"history_orders": [dict(ORDER, type=1)], "deals": [dict(DEAL, type=1, entry=1)]})
+
+
+def test_positions_timeout_before_send_is_a_clean_pre_send_failure_and_next_order_works(tmp_path):
+    positions = [dict(identifier=999, ticket=4321, symbol="BTCUSD", type=0, volume="0.02", magic=123)]
+    queries = 0
+
+    def broker(op, params, data):
+        nonlocal queries
+        if op == "positions" and params:
+            queries += 1
+            return "SILENT" if queries <= 3 else data
+        return data
+
+    async def scenario(config, calls):
+        async with MT5MarketExecution(config) as execution:
+            with pytest.raises(MT5PreSendError, match="UNAVAILABLE"):
+                await execution.submit("BTCUSD", "SELL", Decimal("0.02"), "IOC", "C02", position_id=999)
+            assert queries == 3
+            assert not any(op == "send" for op, _ in calls)
+            assert execution._db.execute("SELECT COUNT(*) FROM market_intents").fetchone()[0] == 0
+            result = await execution.submit("BTCUSD", "SELL", Decimal("0.02"), "IOC", "C03", position_id=999)
+            assert result.fills[0].position_id == 999
+    run_case(tmp_path, scenario, positions=positions, broker=broker,
+             replies={"history_orders": [dict(ORDER, type=1)], "deals": [dict(DEAL, type=1, entry=1)]})
+
+
+def test_positions_query_recovers_on_retry(tmp_path):
+    positions = [dict(identifier=999, ticket=4321, symbol="BTCUSD", type=0, volume="0.02", magic=123)]
+    queries = 0
+
+    def broker(op, params, data):
+        nonlocal queries
+        if op == "positions" and params:
+            queries += 1
+            return "SILENT" if queries == 1 else data
+        return data
+
+    async def scenario(config, calls):
+        async with MT5MarketExecution(config) as execution:
+            result = await execution.submit("BTCUSD", "SELL", Decimal("0.02"), "IOC", "C02", position_id=999)
+            assert result.fills[0].position_id == 999 and queries == 2
+    run_case(tmp_path, scenario, positions=positions, broker=broker,
              replies={"history_orders": [dict(ORDER, type=1)], "deals": [dict(DEAL, type=1, entry=1)]})
 
 

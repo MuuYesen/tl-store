@@ -118,6 +118,10 @@ class _LiveMarketReceipt:
             self.published = True
 
 
+class MT5PreSendError(MT5GatewayError):
+    """The gateway failed before the intent was journaled, so nothing reached the broker."""
+
+
 class DuplicateMT5Intent(ValueError):
     """The client ID already exists in the persistent intent journal."""
 
@@ -371,9 +375,26 @@ class MT5MarketExecution:
                 or not raw["order_mode"] & 1 or not raw["filling_mode"] & 3):
             raise ValueError("Broker contract does not permit qualified linear CFD market execution")
 
+    async def _positions_with_retry(self, symbol, *, attempts=3, budget=4.0, pause=0.2):
+        """Read live positions; retry transient query failures within a bounded total time."""
+        deadline = asyncio.get_running_loop().time() + budget
+        for attempt in range(attempts):
+            try:
+                if attempt == 0:
+                    return await self.gateway.request("positions", {"symbol": symbol})
+                async with asyncio.timeout(max(deadline - asyncio.get_running_loop().time(), 0.1)):
+                    return await self.gateway.request("positions", {"symbol": symbol})
+            except (MT5GatewayError, TimeoutError) as error:
+                code = getattr(error, "code", "UNAVAILABLE")
+                if (code not in {"UNAVAILABLE", "TIMEOUT"} or attempt == attempts - 1
+                        or asyncio.get_running_loop().time() + pause >= deadline):
+                    raise error if isinstance(error, MT5GatewayError) else MT5GatewayError(
+                        "UNAVAILABLE", "The gateway did not answer the query") from error
+                await asyncio.sleep(pause)
+
     async def _close_ticket(self, symbol, side, lots, position_id):
         positive_id(position_id)
-        rows = await self.gateway.request("positions", {"symbol": symbol})
+        rows = await self._positions_with_retry(symbol)
         if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
             raise ValueError("Invalid authoritative MT5 positions")
         positions = [row for row in rows if row.get("identifier") == position_id]
@@ -397,22 +418,28 @@ class MT5MarketExecution:
             self._require_clear()
             if self._events.done():
                 raise MT5GatewayError("DISCONNECTED", "Reconcile before reopening the MT5 session")
-            if symbol not in self._contracts:
-                raise ValueError("The symbol is outside this execution session")
-            lots = self._contracts[symbol].quantity_to_lots(quantity)
-            raw = self.gateway.instruments[symbol]
-            filling_flag, filling_code = FILLINGS[tif]
-            if not raw["filling_mode"] & filling_flag:
-                raise ValueError("Broker does not support the requested filling policy")
-            native_side = SIDES[side]
-            request = dict(action=1, symbol=symbol, type=native_side, volume=format(lots, "f"),
-                           type_filling=filling_code, type_time=0, magic=self.config.magic,
-                           deviation=self.config.deviation, comment=client_id)
-            if position_id is not None:
-                request["position"] = await self._close_ticket(symbol, native_side, lots, position_id)
-            request_key = f"mt5:{self.config.profile.login}:{self.config.magic}:{client_id}"
-            if self.broker_clock is not None:
-                self.broker_clock.require_ready()
+            try:
+                if symbol not in self._contracts:
+                    raise ValueError("The symbol is outside this execution session")
+                lots = self._contracts[symbol].quantity_to_lots(quantity)
+                raw = self.gateway.instruments[symbol]
+                filling_flag, filling_code = FILLINGS[tif]
+                if not raw["filling_mode"] & filling_flag:
+                    raise ValueError("Broker does not support the requested filling policy")
+                native_side = SIDES[side]
+                request = dict(action=1, symbol=symbol, type=native_side, volume=format(lots, "f"),
+                               type_filling=filling_code, type_time=0, magic=self.config.magic,
+                               deviation=self.config.deviation, comment=client_id)
+                if position_id is not None:
+                    request["position"] = await self._close_ticket(symbol, native_side, lots, position_id)
+                request_key = f"mt5:{self.config.profile.login}:{self.config.magic}:{client_id}"
+                if self.broker_clock is not None:
+                    self.broker_clock.require_ready()
+            except MT5PreSendError:
+                raise
+            except MT5GatewayError as error:
+                # Failed before the intent was journaled and before any send: provably not sent.
+                raise MT5PreSendError(error.code, str(error)) from error
             self._record(request_key)
             try:
                 if on_submitted is not None:

@@ -11,7 +11,7 @@ from nautilus_trader.core import UUID4
 from nautilus_trader.live.clients import ExecutionClient, ExecutionClientFactory
 
 from .broker_clock import MT5BrokerClock
-from .execution import DuplicateMT5Intent, MT5ExecutionConfig, MT5MarketExecution
+from .execution import DuplicateMT5Intent, MT5ExecutionConfig, MT5PreSendError, MT5MarketExecution
 from .gateway import MT5GatewayError
 from .market_data import number
 from .reconciliation import MT5Reconciler
@@ -305,7 +305,8 @@ class MT5ExecutionClient(ExecutionClient):
             )
         except DuplicateMT5Intent:
             raise
-        except ValueError as error:
+        except (ValueError, MT5PreSendError) as error:
+            # Both are raised before the intent is journaled or sent; nothing is left in flight.
             self.generate_order_denied(order, str(error))
             return
         # Submit has queued the native fill and committed the intent. This
