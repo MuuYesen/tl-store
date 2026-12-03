@@ -167,7 +167,7 @@ class MT5ExecutionClient(ExecutionClient):
             price = number(row["price_open"])
             items.append({
                 "instrument": f"{row['symbol']}.{self.venue}", "side": "BUY" if row["type"] == 0 else "SELL",
-                "qty": format(quantity, "f"), "qty_unit": spec["currency_base"], "avg_price": format(price, "f"),
+                "qty": format(quantity, "f"), "avg_price": format(price, "f"),
                 "market_value": format(quantity * price, "f"),
                 "valuation": {"method": "open_price", "ccy": row["profit_currency"], "ts": proof["positions_ts_ns"]},
             })
