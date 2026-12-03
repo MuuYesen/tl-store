@@ -106,6 +106,8 @@ class MT5Gateway:
         self._socket = None
         self._reader = None
         self._retired = False
+        self._on_stream_loss = None
+        self._stream_subscribed = False
         self.account = {}
         self.instruments = {}
 
@@ -170,6 +172,10 @@ class MT5Gateway:
                     await asyncio.gather(self._reader, return_exceptions=True)
                 self._reader = self._socket = None
 
+    def watch_stream_loss(self, callback):
+        """Notify the host once when a monitored subscription loses continuity."""
+        self._on_stream_loss = callback
+
     async def _read(self):
         try:
             async for raw in self._socket:
@@ -181,8 +187,9 @@ class MT5Gateway:
                     if future is not None and not future.done():
                         future.set_result(message)
                 elif message.get("event") in {"quote", "gap", "transaction"}:
-                    if message["event"] == "gap" and not self.readonly:
-                        break  # An execution session that missed broker facts is no longer armed.
+                    if (message["event"] == "gap"
+                            and (not self.readonly or self._on_stream_loss is not None)):
+                        break  # An opted-in strategy must rebuild after a continuity loss.
                     if (message.get("event") != "transaction"
                             and message.get("symbol") not in self.profile.symbols):
                         break
@@ -192,7 +199,10 @@ class MT5Gateway:
         except (WebSocketException, OSError, ValueError, asyncio.QueueFull):
             pass
         finally:
+            unexpected = self._stream_subscribed and not self._retired
             self._retire()
+            if unexpected and self._on_stream_loss is not None:
+                self._on_stream_loss()
 
     async def request(self, operation, parameters=None):
         if operation not in READ_OPERATIONS | {"send"}:
@@ -235,6 +245,7 @@ class MT5Gateway:
     async def subscribe(self, symbol, *, execution=False):
         if symbol not in self.instruments:
             raise ValueError("The symbol is outside this gateway profile")
+        self._stream_subscribed = True
         ack = await self.request("subscribe", {"symbols": [symbol], "execution": execution})
         if (not isinstance(ack, dict) or symbol not in ack.get("symbols", [])
                 or symbol not in ack.get("active_ea_symbols", []) or ack.get("execution") is not execution):

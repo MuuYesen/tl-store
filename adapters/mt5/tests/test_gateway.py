@@ -117,3 +117,31 @@ def test_collector_history_is_bounded_and_filters_to_the_exact_symbol():
             assert await collector.history("deals", "BTCUSD", 1, 20) == [{"symbol": "BTCUSD", "ticket": 1}]
 
     run_gateway_test(handler, scenario)
+
+
+@pytest.mark.parametrize("readonly, explicit_gap", [(True, True), (False, True), (True, False)])
+def test_active_strategy_stream_loss_notifies_once(readonly, explicit_gap):
+    async def handler(ws):
+        await respond(ws, {"connected": True, "account_login": PROFILE.login,
+                           "account_server": PROFILE.server, "protocol_version": 1,
+                           "session": "gateway-1", "read_only": readonly, "trade_allowed": True})
+        await respond(ws, {"login": PROFILE.login, "server": PROFILE.server, "trade_mode": 0})
+        await respond(ws, [{"name": "BTCUSD"}])
+        await respond(ws, {"symbols": ["BTCUSD"], "execution": not readonly,
+                           "active_ea_symbols": ["BTCUSD"]})
+        if explicit_gap:
+            await ws.send(json.dumps({"event": "gap", "symbol": "BTCUSD", "session": "old"}))
+            await ws.wait_closed()
+        else:
+            await ws.close()
+
+    async def scenario(profile):
+        calls = []
+        async with MT5Gateway(profile, TOKEN, readonly=readonly) as gateway:
+            gateway.watch_stream_loss(lambda: calls.append("lost"))
+            await gateway.subscribe("BTCUSD", execution=not readonly)
+            with pytest.raises(MT5GatewayError, match="DISCONNECTED"):
+                await gateway.next_event()
+        assert calls == ["lost"]
+
+    run_gateway_test(handler, scenario)

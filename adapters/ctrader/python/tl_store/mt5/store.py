@@ -1,6 +1,7 @@
 """MT5 discovery, inert assembly and independently configured Demo clients."""
 
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from nautilus_trader.common import Environment
@@ -24,6 +25,7 @@ class MT5StoreConfig:
     strategy_config: StrategyConfig | None = None
     allow_demo_read: bool = False
     allow_demo_execution: bool = False
+    on_stream_loss: Callable[[str], None] | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self):
         if type(self.allow_demo_read) is not bool:
@@ -73,6 +75,11 @@ def build_adapter(config):
     instrument_id = InstrumentId(Symbol(symbol), Venue("MT5"))
     supported = BarType.from_str(f"{instrument_id}-1-SECOND-MID-INTERNAL")
 
+    def notify(role):
+        if config.on_stream_loss is not None:
+            return lambda: config.on_stream_loss(role)
+        return None
+
     def validate_feed(value):
         if not isinstance(value, BarType):
             raise TypeError("Official MT5 BarType required")
@@ -92,9 +99,11 @@ def build_adapter(config):
             strategy_id=StrategyId("MT5ICSECOND-001"), oms_type=OmsType.HEDGING),
         data_factories={"MT5": MT5DataClientFactory(config.market_data, AssetClass.CRYPTOCURRENCY,
                                                   qualification_only=not config.allow_demo_read,
-                                                  expected_currency=config.execution.currency)},
+                                                  expected_currency=config.execution.currency,
+                                                  on_stream_loss=notify("collector"))},
         exec_factories={"MT5": MT5ExecutionClientFactory(
             config.execution, qualification_only=not config.allow_demo_execution,
+            on_stream_loss=notify("execution"),
         )},
         validate_feed=validate_feed, compile_feed=compile_feed,
     )

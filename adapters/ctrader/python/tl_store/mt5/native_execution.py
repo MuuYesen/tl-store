@@ -17,11 +17,12 @@ from .reconciliation import MT5Reconciler
 
 
 class MT5ExecutionClient(ExecutionClient):
-    def __init__(self, *, name, options, qualification_only=False, **kwargs):
+    def __init__(self, *, name, options, qualification_only=False, on_stream_loss=None, **kwargs):
         super().__init__(name=name, **kwargs)
         self._native_client_id = m.ClientId(name)
         self.options = options
         self.qualification_only = qualification_only
+        self.on_stream_loss = on_stream_loss
         self.transport = None
         self._reconciler = None
 
@@ -30,6 +31,8 @@ class MT5ExecutionClient(ExecutionClient):
             raise MT5GatewayError("QUALIFICATION_ONLY", "MT5 Store is limited to offline assembly")
         broker_clock = MT5BrokerClock()
         transport = MT5MarketExecution(self.options, broker_clock=broker_clock)
+        if self.on_stream_loss is not None:
+            transport.gateway.watch_stream_loss(self.on_stream_loss)
         try:
             await transport.__aenter__()
             self.transport = transport
@@ -298,11 +301,12 @@ class MT5ExecutionClient(ExecutionClient):
 class MT5ExecutionClientFactory(ExecutionClientFactory):
     _tradelearn_order_groups = False
 
-    def __init__(self, options, *, qualification_only=False):
+    def __init__(self, options, *, qualification_only=False, on_stream_loss=None):
         if not isinstance(options, MT5ExecutionConfig):
             raise TypeError("MT5ExecutionConfig required")
         self.options = options
         self.qualification_only = qualification_only
+        self.on_stream_loss = on_stream_loss
 
     def create(self, *, name, config, cache, clock, trader_id):
         return MT5ExecutionClient(
@@ -310,5 +314,5 @@ class MT5ExecutionClientFactory(ExecutionClientFactory):
             venue=m.Venue("MT5"), account_id=m.AccountId(f"MT5-{self.options.profile.login}"),
             account_type=m.AccountType.MARGIN, oms_type=m.OmsType.HEDGING,
             base_currency=m.Currency.from_str(self.options.currency), options=self.options,
-            qualification_only=self.qualification_only,
+            qualification_only=self.qualification_only, on_stream_loss=self.on_stream_loss,
         )

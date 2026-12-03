@@ -99,11 +99,13 @@ class MT5QuoteProjector:
 
 
 class MT5DataClient(MarketDataClient):
-    def __init__(self, *, options, asset_class, qualification_only=False, expected_currency=None, **kwargs):
+    def __init__(self, *, options, asset_class, qualification_only=False, expected_currency=None,
+                 on_stream_loss=None, **kwargs):
         super().__init__(**kwargs)
         self._mt5_options = options
         self._qualification_only = qualification_only
         self._expected_currency = expected_currency
+        self._on_stream_loss = on_stream_loss
         self._mt5_asset_class = asset_class
         self._mt5_source = None
         self._mt5_projector = None
@@ -115,6 +117,8 @@ class MT5DataClient(MarketDataClient):
         if self._qualification_only:
             raise MT5GatewayError("QUALIFICATION_ONLY", "MT5 Store is limited to offline assembly")
         source = MT5ReadOnlyCollector(self._mt5_options)
+        if self._on_stream_loss is not None:
+            source.gateway.watch_stream_loss(self._on_stream_loss)
         async with asyncio.timeout(30):
             await source.__aenter__()
         self._mt5_source = source
@@ -179,15 +183,18 @@ class MT5DataClient(MarketDataClient):
 
 
 class MT5DataClientFactory(DataClientFactory):
-    def __init__(self, options, asset_class, *, qualification_only=False, expected_currency=None):
+    def __init__(self, options, asset_class, *, qualification_only=False, expected_currency=None,
+                 on_stream_loss=None):
         if not isinstance(options, MT5ReadOnlyConfig):
             raise TypeError("MT5ReadOnlyConfig required")
         self.options = options
         self.asset_class = asset_class
         self.qualification_only = qualification_only
         self.expected_currency = expected_currency
+        self.on_stream_loss = on_stream_loss
 
     def create(self, *, name, config, cache, clock):
         return MT5DataClient(name=name, config=config, cache=cache, clock=clock, venue=Venue("MT5"),
                              options=self.options, asset_class=self.asset_class,
-                             qualification_only=self.qualification_only, expected_currency=self.expected_currency)
+                             qualification_only=self.qualification_only, expected_currency=self.expected_currency,
+                             on_stream_loss=self.on_stream_loss)
