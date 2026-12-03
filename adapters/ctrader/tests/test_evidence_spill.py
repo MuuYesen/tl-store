@@ -510,3 +510,77 @@ def test_reopen_verification_and_counts_stream_without_materializing_the_table(t
     assert max(fetches) <= 256, fetches
     store._db = store._db_real
     store.close()
+
+
+class Live(Admitted):
+    status = m.OrderStatus.FILLED
+    trade_ids = ()
+
+
+def connected_client(directory, monkeypatch):
+    """A client whose real `_connect` runs against a scripted session and transport."""
+    c = client(directory, hot=4, batch=2)
+    c._connect = MethodType(CTraderExecutionClient._connect, c)
+    emitted = []
+    for name in ("generate_order_filled", "generate_order_accepted", "generate_order_rejected",
+                 "generate_order_canceled", "generate_order_expired"):
+        setattr(c, name, lambda *a, _n=name, **k: emitted.append(_n))
+    snapshot = {"trader": {"trader": {"ctidTraderAccountId": 1, "traderLogin": 123, "depositAssetId": 1}},
+                "orders": [], "deals": [], "close_bindings": {}, "reconcile": {"position": []}}
+
+    class Transport:
+        async def snapshot(self, *_):
+            return snapshot
+
+    class Session:
+        async def acquire(self, execution):
+            return Transport()
+
+    async def no_contracts(*_):
+        return {}
+
+    async def no_funds():
+        return None
+
+    async def no_disconnect():
+        return None
+
+    monkeypatch.setattr(execution, "load_contracts", no_contracts)
+    c.session = Session()
+    c.clock = SimpleNamespace(timestamp_ns=lambda: 0)
+    c.options.live = False
+    c.options.history_lookback_ms = 1
+    c.options.require_flat_on_connect = False
+    c.options.economics = None
+    c.contracts = {}
+    c._events = c._recovery_loop = lambda: asyncio.sleep(0)
+    c._handle_instrument = lambda spec: None
+    c._refresh_funds = no_funds
+    c._disconnect = no_disconnect
+    c.create_task = lambda coro, name: (coro.close(), name)[1]
+    c._tasks = []
+    c._ready = False
+    return c, snapshot, emitted
+
+
+@pytest.mark.parametrize("spilled", [False, True])
+def test_real_connect_then_replay_never_reemits_fills_or_acceptances(tmp_path, monkeypatch, spilled):
+    c, snapshot, emitted = connected_client(str(tmp_path), monkeypatch)
+    for oid in range(1, 21):
+        admit(c, oid)
+    oid = 1 if spilled else 20
+    assert (oid in c._orders.hot) is (not spilled)
+    snapshot["orders"] = [order_row(oid, 2, f"C{oid}")]
+    snapshot["deals"] = [deal_row(oid, oid * 10)]
+    snapshot["close_bindings"] = {}
+
+    asyncio.run(c._connect())  # the real reconnect path, twice
+    asyncio.run(c._connect())
+    assert c._ready
+
+    row = deal_row(oid, oid * 10)
+    detail = {"order": order_row(oid, 2, f"C{oid}"), "deal": [row]}
+    c.cache = SimpleNamespace(order=lambda cid: Live(str(cid)))
+    asyncio.run(c._apply_order_details(oid, detail, prepared=({}, {oid * 10: row}, report(oid))))
+    assert emitted == [], emitted
+    assert (oid, oid * 10) in c._filled

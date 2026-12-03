@@ -78,7 +78,7 @@ class CTraderExecutionClient(ExecutionClient):
         for name in names:
             previous = old[name]
             if previous is not None:
-                maps[name].hot.update(previous.hot) if hasattr(maps[name].hot, "update") else maps[name].hot.update(previous.hot)
+                maps[name].hot.update(previous.hot)
         local = LocalOrders(self._spill)
         previous_local = getattr(self, "_local", None)
         if previous_local is not None:
