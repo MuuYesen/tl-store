@@ -3,6 +3,7 @@
 import asyncio
 from datetime import datetime
 from decimal import Decimal
+import logging
 import time
 
 from nautilus_trader import model as m
@@ -16,6 +17,9 @@ from .market_data import number
 from .reconciliation import MT5Reconciler
 
 
+LOG = logging.getLogger(__name__)
+
+
 class MT5ExecutionClient(ExecutionClient):
     def __init__(self, *, name, options, qualification_only=False, on_stream_loss=None, **kwargs):
         super().__init__(name=name, **kwargs)
@@ -25,6 +29,8 @@ class MT5ExecutionClient(ExecutionClient):
         self.on_stream_loss = on_stream_loss
         self.transport = None
         self._reconciler = None
+        self._account_observation_task = None
+        self._account_observation_needed = False
 
     async def _connect(self):
         if self.qualification_only:
@@ -62,6 +68,11 @@ class MT5ExecutionClient(ExecutionClient):
     async def _disconnect(self):
         transport, self.transport = self.transport, None
         self._reconciler = None
+        task, self._account_observation_task = self._account_observation_task, None
+        self._account_observation_needed = False
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
         if transport is not None:
             await transport.__aexit__()
 
@@ -91,9 +102,38 @@ class MT5ExecutionClient(ExecutionClient):
         self.generate_account_state([balance], [], True, source_ns, raw)
 
     async def _query_account(self, command):
+        # The periodic request can share an already running observation.
+        await asyncio.shield(self._schedule_account_observation(after_fill=False))
+
+    def _schedule_account_observation(self, *, after_fill=True):
         if self.transport is None:
             raise MT5GatewayError("DISCONNECTED", "MT5 account is not connected")
-        gateway = self.transport.gateway
+        task = self._account_observation_task
+        if task is None or task.done():
+            self._account_observation_needed = True
+            task = asyncio.create_task(self._read_account_observations(self.transport.gateway))
+            task.add_done_callback(self._report_account_observation_failure)
+            self._account_observation_task = task
+        elif after_fill:
+            # Any number of fills during a read require only one follow-up.
+            self._account_observation_needed = True
+        return task
+
+    @staticmethod
+    def _report_account_observation_failure(task):
+        if task.cancelled():
+            return
+        error = task.exception()
+        if error is not None:
+            code = error.code if isinstance(error, MT5GatewayError) else type(error).__name__
+            LOG.warning("MT5 account observation failed: %s", code)
+
+    async def _read_account_observations(self, gateway):
+        while self._account_observation_needed:
+            self._account_observation_needed = False
+            await self._observe_account(gateway)
+
+    async def _observe_account(self, gateway):
         account = await gateway.request("account")
         observed_ns = self.clock.timestamp_ns()
         funds = self._project_account(account)
@@ -105,7 +145,8 @@ class MT5ExecutionClient(ExecutionClient):
             proof = None
         if proof is not None:
             funds[1]["mt5_open_positions"] = proof
-        self._emit_funds(funds, source_ns=observed_ns)
+        if not self._account_observation_needed:
+            self._emit_funds(funds, source_ns=observed_ns)
 
     def _open_position_evidence(self, gateway, account, observed_ns, positions):
         # A successful native positions_get with no arguments covers the account.
@@ -256,7 +297,7 @@ class MT5ExecutionClient(ExecutionClient):
 
         try:
             symbol, side, quantity, tif, position_id = self._market_options(command)
-            await self.transport.submit(
+            outcome = await self.transport.submit(
                 symbol, side, quantity, tif, str(order.client_order_id),
                 position_id=position_id, on_submitted=lambda: self.generate_order_submitted(order),
                 on_placed=publish_placed,
@@ -267,6 +308,10 @@ class MT5ExecutionClient(ExecutionClient):
         except ValueError as error:
             self.generate_order_denied(order, str(error))
             return
+        # Submit has queued the native fill and committed the intent. This
+        # observation never waits inside the execution path.
+        if outcome.fills and self.transport is not None:
+            self._schedule_account_observation()
 
     def _publish_outcome(self, order, symbol, outcome, *, placed):
         if outcome.status == "REJECTED":

@@ -71,6 +71,7 @@ def test_native_unknown_outcome_leaves_submitted_and_latches(tmp_path):
             with pytest.raises(MT5GatewayError, match="OUTCOME_UNKNOWN"):
                 await client._submit_order(buy(orders, "C01"))
             assert [name for name, _ in outputs][-1] == "generate_order_submitted"
+            assert client._account_observation_task is None
             with pytest.raises(MT5GatewayError, match="OUTCOME_UNKNOWN"):
                 await client._submit_order(buy(orders, "C02"))
             assert sum(op == "send" for op, _ in calls) == 1
@@ -271,3 +272,102 @@ def test_account_query_preserves_unfiltered_native_positions(tmp_path):
         finally:
             await client._disconnect()
     run_case(tmp_path, scenario, clock_facts=True)
+
+
+def test_verified_fill_schedules_nonblocking_full_account_read(tmp_path):
+    async def scenario(config, calls):
+        client, orders = native_client(config)
+        outputs = observe_native_outputs(client)
+        try:
+            await client._connect()
+            await client._submit_order(buy(orders, "C01"))
+            assert outputs[-1][0] == "generate_order_filled"
+            await asyncio.wait_for(client._account_observation_task, timeout=1)
+            positions = outputs[-1][1][-1]["mt5_open_positions"]
+            assert positions["scope"] == "full_account"
+            assert calls[-2:] == [("account", {}), ("positions", {})]
+            assert sum(op == "send" for op, _ in calls) == 1
+        finally:
+            await client._disconnect()
+    run_case(tmp_path, scenario, clock_facts=True)
+
+
+def test_fill_during_account_read_coalesces_and_disconnect_cancels(tmp_path):
+    async def scenario(config, _calls):
+        client, _ = native_client(config)
+        observe_native_outputs(client)
+        await client._connect()
+        cycle_started, unpause = asyncio.Event(), asyncio.Event()
+        observed = []
+
+        async def read(gateway):
+            observed.append(gateway)
+            cycle_started.set()
+            await unpause.wait()
+
+        client._observe_account = read
+        try:
+            client._schedule_account_observation()
+            await cycle_started.wait()
+            task = client._account_observation_task
+            for _ in range(10):
+                assert client._schedule_account_observation() is task
+            baseline = asyncio.create_task(client._query_account(None))
+            await asyncio.sleep(0)
+            assert observed == [client.transport.gateway]
+            unpause.set()
+            await asyncio.wait_for(baseline, timeout=1)
+            assert observed == [client.transport.gateway] * 2
+
+            cycle_started.clear()
+            unpause.clear()
+            pending = client._schedule_account_observation()
+            await cycle_started.wait()
+            await client._disconnect()
+            assert pending.cancelled()
+        finally:
+            await client._disconnect()
+    run_case(tmp_path, scenario, clock_facts=True)
+
+
+
+def test_post_fill_observation_omits_unproven_positions(tmp_path):
+    replies = {"positions": []}
+
+    async def scenario(config, _calls):
+        client, orders = native_client(config)
+        outputs = observe_native_outputs(client)
+        try:
+            await client._connect()
+            replies["positions"] = [{"symbol": "FOREIGN"}]
+            await client._submit_order(buy(orders, "C01"))
+            await asyncio.wait_for(client._account_observation_task, timeout=1)
+            assert outputs[-1][0] == "generate_account_state"
+            assert "mt5_open_positions" not in outputs[-1][1][-1]
+        finally:
+            await client._disconnect()
+    run_case(tmp_path, scenario, clock_facts=True, replies=replies)
+
+
+def test_account_mismatch_preserves_periodic_error_and_publishes_no_sample(tmp_path, caplog):
+    replies = {}
+
+    async def scenario(config, calls):
+        client, _ = native_client(config)
+        outputs = observe_native_outputs(client)
+        try:
+            await client._connect()
+            before = len(outputs)
+            replies["account"] = dict(login=99, server=config.profile.server, trade_mode=0,
+                                      margin_mode=2, currency="USD")
+            with pytest.raises(MT5GatewayError, match="ACCOUNT_MISMATCH"):
+                await client._query_account(None)
+            assert len(outputs) == before
+            assert calls[-1] == ("account", {})
+            assert "ACCOUNT_MISMATCH" in caplog.text
+        finally:
+            await client._disconnect()
+
+    # Keep the mock's override mapping shared so startup uses the valid account.
+    replies["unused"] = None
+    run_case(tmp_path, scenario, clock_facts=True, replies=replies)
