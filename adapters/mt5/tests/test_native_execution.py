@@ -471,6 +471,8 @@ def test_account_observation_carries_broker_neutral_v2_block(tmp_path):
             assert total == sum(Decimal(p["volume"]) * Decimal(p["contract_size"]) * Decimal(p["price_open"])
                                 for p in proof["positions"])
             assert all(p["valuation"]["method"] == "open_price" for p in block["positions"])
+            # The broker's base currency is not a quantity unit (CFD base can be the quote currency).
+            assert block["positions"] and all("qty_unit" not in p for p in block["positions"])
         finally:
             await client._disconnect()
     run_case(tmp_path, scenario, clock_facts=True)
