@@ -507,6 +507,26 @@ def test_position_items_carry_price_current_as_mark_price_and_position_id(tmp_pa
         assert item["market_value"] == "600.00"
     run_case(tmp_path, scenario, clock_facts=True)
 
+@pytest.mark.parametrize(('profit', 'expected'), [('-1.25', '-1.25'), ('0', '0'), (None, None), ('NaN', None)])
+def test_account_observation_reports_native_profit_when_valid(tmp_path, profit, expected):
+    def broker(op, params, default):
+        if op == 'account' and profit is not None:
+            return dict(default, profit=profit)
+        return default
+
+    async def scenario(config, _calls):
+        client, _ = native_client(config)
+        outputs = observe_native_outputs(client)
+        try:
+            await client._connect()
+            block = outputs[-1][1][-1]['observation_v2']['account']
+            assert block.get('unrealized_pnl') == expected
+            assert ('unrealized_pnl' in block) == (expected is not None)
+        finally:
+            await client._disconnect()
+
+    run_case(tmp_path, scenario, clock_facts=True, broker=broker)
+
 
 @pytest.mark.parametrize("positions", [[], None])
 def test_combined_account_and_positions_uses_one_rpc_and_preserves_native_clocks(tmp_path, positions):
