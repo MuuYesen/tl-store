@@ -21,12 +21,14 @@ LOG = logging.getLogger(__name__)
 
 
 class MT5ExecutionClient(ExecutionClient):
-    def __init__(self, *, name, options, qualification_only=False, on_stream_loss=None, **kwargs):
+    def __init__(self, *, name, options, qualification_only=False, on_stream_loss=None,
+                 on_submit_response=None, **kwargs):
         super().__init__(name=name, **kwargs)
         self._native_client_id = m.ClientId(name)
         self.options = options
         self.qualification_only = qualification_only
         self.on_stream_loss = on_stream_loss
+        self.on_submit_response = on_submit_response
         self.transport = None
         self._reconciler = None
         self._account_observation_task = None
@@ -100,6 +102,12 @@ class MT5ExecutionClient(ExecutionClient):
               "account": {"currency": account["currency"], "equity": str(equity), "available_margin": str(free),
                           "margin_used": str(margin)},
               "positions_complete": False}
+        if account.get("balance") is not None:
+            try:
+                v2["account"]["balance"] = format(number(account["balance"]), "f")
+            except ValueError:
+                # An unavailable native cash balance leaves the other account facts usable.
+                pass
         return balance, {"mt5_funds": mt5, "observation_v2": v2}
 
     def _emit_funds(self, account, *, source_ns=None):
@@ -142,13 +150,30 @@ class MT5ExecutionClient(ExecutionClient):
             await self._observe_account(gateway)
 
     async def _observe_account(self, gateway):
-        account = await gateway.request("account")
-        observed_ns = self.clock.timestamp_ns()
+        requested_at = time.time_ns()
+        response = await gateway.request("account", {"with_full_positions": True})
+        received_at = time.time_ns()
+        position_clock = None
+        bundled = isinstance(response, dict) and "account" in response
+        if bundled:
+            account = response["account"]
+            observed_ns = response.get("account_ts_ns")
+            position_clock = response.get("positions_ts_ns")
+            if (type(observed_ns) is not int or type(position_clock) is not int
+                    or not requested_at <= observed_ns <= position_clock <= received_at):
+                raise ValueError("Unproven MT5 account and positions timestamps")
+            positions = response.get("positions")
+        else:
+            account = response
+            observed_ns = self.clock.timestamp_ns()
         funds = self._project_account(account)
         try:
-            async with asyncio.timeout(3):
-                positions = await gateway.request("positions")
-            proof = self._open_position_evidence(gateway, account, observed_ns, positions)
+            if not bundled:
+                async with asyncio.timeout(3):
+                    positions = await gateway.request("positions")
+                position_clock = self.clock.timestamp_ns()
+            proof = self._open_position_evidence(gateway, account, observed_ns, positions,
+                                                 position_clock)
         except (MT5GatewayError, TimeoutError, KeyError, TypeError, ValueError):
             proof = None
         if proof is not None:
@@ -174,7 +199,7 @@ class MT5ExecutionClient(ExecutionClient):
         return {"positions": items, "positions_complete": True,
                 "positions_ts_ns": proof["positions_ts_ns"], "positions_method": "open_price"}
 
-    def _open_position_evidence(self, gateway, account, observed_ns, positions):
+    def _open_position_evidence(self, gateway, account, observed_ns, positions, position_clock):
         # A successful native positions_get with no arguments covers the account.
         if not isinstance(positions, list) or len(positions) > 128:
             return None
@@ -193,7 +218,7 @@ class MT5ExecutionClient(ExecutionClient):
         return {
             "schema_version": 1, "scope": "full_account", "account_id": account["login"],
             "server": account["server"], "currency": account["currency"], "account_ts_ns": observed_ns,
-            "positions_ts_ns": self.clock.timestamp_ns(), "positions": rows,
+            "positions_ts_ns": position_clock, "positions": rows,
         }
 
     @staticmethod
@@ -327,6 +352,7 @@ class MT5ExecutionClient(ExecutionClient):
                 symbol, side, quantity, tif, str(order.client_order_id),
                 position_id=position_id, on_submitted=lambda: self.generate_order_submitted(order),
                 on_placed=publish_placed,
+                on_submit_response=self.on_submit_response,
                 on_confirmed=lambda outcome: self._publish_outcome(order, symbol, outcome, placed=placed),
             )
         except DuplicateMT5Intent:
@@ -409,6 +435,7 @@ class MT5ExecutionClientFactory(ExecutionClientFactory):
         self.options = options
         self.qualification_only = qualification_only
         self.on_stream_loss = on_stream_loss
+        self.on_submit_response = None
 
     def create(self, *, name, config, cache, clock, trader_id):
         return MT5ExecutionClient(
@@ -417,4 +444,5 @@ class MT5ExecutionClientFactory(ExecutionClientFactory):
             account_type=m.AccountType.MARGIN, oms_type=m.OmsType.HEDGING,
             base_currency=m.Currency.from_str(self.options.currency), options=self.options,
             qualification_only=self.qualification_only, on_stream_loss=self.on_stream_loss,
+            on_submit_response=self.on_submit_response,
         )

@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import ipaddress
 import itertools
 import json
+import logging
 import re
 from urllib.parse import urlsplit
 
@@ -12,10 +13,13 @@ from websockets.asyncio.client import connect
 from websockets.exceptions import WebSocketException
 
 
+LOG = logging.getLogger(__name__)
+
+
 READ_OPERATIONS = frozenset({
     "hello", "account", "symbols", "positions", "orders", "deals",
     "history_orders", "bars", "bars_page", "ping", "subscribe", "unsubscribe",
-    "subscribe_depth", "unsubscribe_depth",
+    "subscribe_depth", "unsubscribe_depth", "order_calc_margin", "submission_outcome",
 })
 SYMBOL = re.compile(r"[A-Za-z0-9_+.#-]{1,64}", re.ASCII)
 LOCAL_SERVICES = frozenset({"localhost", "mt5", "mt5-gateway"})
@@ -151,7 +155,7 @@ class MT5Gateway:
     async def __aexit__(self, *_):
         await self.close()
 
-    def _retire(self):
+    def _retire(self, *, notify_loss):
         if self._retired:
             return
         self._retired = True
@@ -161,9 +165,15 @@ class MT5Gateway:
         while not self._events.empty():
             self._events.get_nowait()
         self._events.put_nowait(None)
+        if notify_loss and self._stream_subscribed and self._on_stream_loss is not None:
+            try:
+                self._on_stream_loss()
+            except Exception:
+                LOG.exception("MT5 stream loss callback failed")
 
-    async def close(self):
-        self._retire()
+    async def close(self, *, notify_loss=False):
+        """Close the session and report continuity loss when invalidated by a failure."""
+        self._retire(notify_loss=notify_loss)
         if self._socket is not None:
             try:
                 await self._socket.close()
@@ -200,15 +210,14 @@ class MT5Gateway:
         except (WebSocketException, OSError, ValueError, asyncio.QueueFull):
             pass
         finally:
-            unexpected = self._stream_subscribed and not self._retired
-            self._retire()
-            if unexpected and self._on_stream_loss is not None:
-                self._on_stream_loss()
+            self._retire(notify_loss=True)
 
     async def request(self, operation, parameters=None):
         if operation not in READ_OPERATIONS | {"send"}:
             raise ValueError("Unsupported MT5 gateway operation")
-        if self.readonly and (operation == "send" or (parameters or {}).get("execution")):
+        if operation == "order_calc_margin" and not self.readonly:
+            raise ValueError("The margin calculation requires a Collector session")
+        if self.readonly and (operation in {"send", "submission_outcome"} or (parameters or {}).get("execution")):
             raise ValueError("The gateway session is read-only")
         if self._socket is None or self._retired:
             raise MT5GatewayError("DISCONNECTED", "Create a fresh session and reconcile")
@@ -222,11 +231,11 @@ class MT5Gateway:
                 message = await response
         except asyncio.CancelledError:
             if operation == "send":
-                self._retire()
+                await self.close(notify_loss=True)
             raise
         except (WebSocketException, OSError, TimeoutError) as error:
             if operation == "send":
-                await self.close()
+                await self.close(notify_loss=True)
                 raise MT5GatewayError("OUTCOME_UNKNOWN", "Reconcile before submitting another order") from error
             raise MT5GatewayError("UNAVAILABLE", "The gateway did not answer the query") from error
         finally:
@@ -239,7 +248,7 @@ class MT5Gateway:
             raw_code = error.get("code") if isinstance(error, dict) else None
             code = raw_code if isinstance(raw_code, str) and re.fullmatch(r"[A-Z_]{1,40}", raw_code) else "PROTOCOL_ERROR"
             if code in {"ACCOUNT_CHANGED", "OUTCOME_UNKNOWN", "PROTOCOL_ERROR"}:
-                await self.close()
+                await self.close(notify_loss=True)
             raise MT5GatewayError(code, "The MT5 gateway refused or did not complete the operation")
         return message.get("data")
 
@@ -250,7 +259,7 @@ class MT5Gateway:
         ack = await self.request("subscribe", {"symbols": [symbol], "execution": execution})
         if (not isinstance(ack, dict) or symbol not in ack.get("symbols", [])
                 or symbol not in ack.get("active_ea_symbols", []) or ack.get("execution") is not execution):
-            await self.close()
+            await self.close(notify_loss=True)
             raise MT5GatewayError("EA_UNAVAILABLE", "The exact MT5 symbol has no active EA")
 
     async def subscribe_depth(self, symbol):
@@ -260,7 +269,7 @@ class MT5Gateway:
         self._stream_subscribed = True
         ack = await self.request("subscribe_depth", {"symbols": [symbol]})
         if not isinstance(ack, dict) or ack.get("symbols") != [symbol] or ack.get("depth") is not True:
-            await self.close()
+            await self.close(notify_loss=True)
             raise MT5GatewayError("PROTOCOL_ERROR", "The exact MT5 depth subscription was not acknowledged")
 
     async def unsubscribe_depth(self, symbol):
@@ -268,7 +277,7 @@ class MT5Gateway:
             raise ValueError("Depth requires the exact symbol on the read-only gateway")
         ack = await self.request("unsubscribe_depth", {"symbols": [symbol]})
         if not isinstance(ack, dict) or ack.get("symbols") != [] or ack.get("depth") is not False:
-            await self.close()
+            await self.close(notify_loss=True)
             raise MT5GatewayError("PROTOCOL_ERROR", "The MT5 depth unsubscription was not acknowledged")
 
     async def next_event(self):

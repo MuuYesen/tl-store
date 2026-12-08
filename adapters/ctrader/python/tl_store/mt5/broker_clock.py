@@ -55,9 +55,12 @@ class MT5BrokerClock:
         if not self.ready:
             raise MT5GatewayError("CLOCK_UNVERIFIED", "Fresh MT5 clock evidence is required")
 
-    def utc_ns(self, broker_ns):
+    def verified_offset_ns(self):
         self.require_ready()
-        utc_ns = broker_ns - self._offset_ms * 1_000_000
+        return self._offset_ms * 1_000_000
+
+    def utc_ns(self, broker_ns):
+        utc_ns = broker_ns - self.verified_offset_ns()
         if not 0 < utc_ns <= time.time_ns() + MAX_SKEW_MS * 1_000_000:
             raise MT5GatewayError("CLOCK_UNVERIFIED", "MT5 broker time is outside the calibrated UTC clock")
         return utc_ns

@@ -75,25 +75,58 @@ def test_plain_websockets_require_private_transport():
         GatewayProfile("ws://user:pass@127.0.0.1:18812", 7, "Broker-Demo", True, ("BTCUSD",))
 
 
-def test_send_timeout_is_unknown_and_retires_session():
+@pytest.mark.parametrize("failure", ["timeout", "cancel", "unknown_reply", "account_changed", "bad_reply", "close"])
+def test_active_execution_session_retirement_reports_continuity_loss_once(failure):
+    async def scenario(profile):
+        calls = []
+        async with MT5Gateway(profile, TOKEN, readonly=False, timeout=.12) as gateway:
+            gateway.watch_stream_loss(lambda: calls.append("lost"))
+            await gateway.subscribe("BTCUSD", execution=True)
+            if failure == "close":
+                await gateway.close()
+            elif failure == "cancel":
+                pending = asyncio.create_task(gateway.request("send", {"request_key": "reconcile-first"}))
+                await asyncio.wait_for(send_received.wait(), timeout=2)
+                pending.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await pending
+            else:
+                code = {
+                    "timeout": "OUTCOME_UNKNOWN",
+                    "unknown_reply": "OUTCOME_UNKNOWN",
+                    "account_changed": "ACCOUNT_CHANGED",
+                    "bad_reply": "PROTOCOL_ERROR",
+                }[failure]
+                with pytest.raises(MT5GatewayError, match=code):
+                    await gateway.request("send", {"request_key": "reconcile-first"})
+            with pytest.raises(MT5GatewayError, match="DISCONNECTED"):
+                await gateway.request("account")
+        assert calls == ([] if failure == "close" else ["lost"])
+        assert server_operations == ([] if failure == "close" else ["send"])
+
     async def handler(ws):
         await respond(ws, {"connected": True, "account_login": PROFILE.login,
                            "account_server": PROFILE.server, "protocol_version": 1,
                            "session": "gateway-1", "read_only": False, "trade_allowed": True})
         await respond(ws, {"login": PROFILE.login, "server": PROFILE.server, "trade_mode": 0})
         await respond(ws, [{"name": "BTCUSD"}])
+        await respond(ws, {"symbols": ["BTCUSD"], "execution": True,
+                           "active_ea_symbols": ["BTCUSD"]})
+        if failure == "close":
+            await ws.wait_closed()
+            return
         request = json.loads(await ws.recv())
-        assert request["op"] == "send"
+        server_operations.append(request["op"])
+        send_received.set()
+        errors = {"unknown_reply": "OUTCOME_UNKNOWN", "account_changed": "ACCOUNT_CHANGED",
+                  "bad_reply": "malformed code"}
+        if failure in errors:
+            await ws.send(json.dumps({"id": request["id"], "ok": False, "error": {"code": errors[failure]}}))
         await ws.wait_closed()
 
-    async def scenario(profile):
-        async with MT5Gateway(profile, TOKEN, readonly=False, timeout=.12) as gateway:
-            with pytest.raises(MT5GatewayError, match="OUTCOME_UNKNOWN"):
-                await gateway.request("send", {"request_key": "reconcile-first"})
-            with pytest.raises(MT5GatewayError, match="DISCONNECTED"):
-                await gateway.request("ping")
+    send_received = asyncio.Event()
+    server_operations = []
     run_gateway_test(handler, scenario)
-
 
 def test_collector_history_is_bounded_and_filters_to_the_exact_symbol():
     from tl_store.mt5 import MT5ReadOnlyCollector, MT5ReadOnlyConfig
