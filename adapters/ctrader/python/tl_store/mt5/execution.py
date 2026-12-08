@@ -4,7 +4,9 @@ import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
+import logging
 from pathlib import Path
+import json
 import re
 import sqlite3
 import time
@@ -13,6 +15,9 @@ from nautilus_trader.model import AssetClass, ClientOrderId
 
 from .gateway import GatewayProfile, MT5Gateway, MT5GatewayError
 from .market_data import MT5Contract, number
+
+
+LOG = logging.getLogger(__name__)
 
 
 # MT5 market orders must explicitly request a native wire filling policy.
@@ -183,7 +188,12 @@ class MT5MarketExecution:
                 "broker_ns INTEGER NOT NULL, utc_ns INTEGER NOT NULL, "
                 "PRIMARY KEY (scope, kind, ticket, field))"
             )
-            self._require_clear()
+            self._db.execute(
+                "CREATE TABLE IF NOT EXISTS market_intent_recovery ("
+                "scope TEXT NOT NULL, intent TEXT NOT NULL, request TEXT NOT NULL, "
+                "position_id INTEGER, recorded_ns INTEGER NOT NULL, clock_offset_ns INTEGER, "
+                "PRIMARY KEY (scope, intent))"
+            )
             await self.gateway.__aenter__()
             account = self.gateway.account
             if (type(account.get("margin_mode")) is not int
@@ -196,6 +206,7 @@ class MT5MarketExecution:
                 self._require_linear_market(raw)
                 self._contracts[symbol] = MT5Contract.from_symbol(raw, AssetClass.CRYPTOCURRENCY, 0)
                 await self.gateway.subscribe(symbol, execution=True)
+            await self._recover_pending()
             self.recovered_position = None
             self._position_times.clear()
             if await self.gateway.request("orders") != []:
@@ -247,7 +258,7 @@ class MT5MarketExecution:
         except Exception as error:
             self._clock_error = error
             self._clock_ready.set()
-            await self.gateway.close()
+            await self.gateway.close(notify_loss=True)
 
     def _require_clear(self):
         if self._db is None:
@@ -256,6 +267,52 @@ class MT5MarketExecution:
             "SELECT 1 FROM market_intents WHERE scope = ? AND pending = 1", (self._scope,)
         ).fetchone():
             raise MT5GatewayError("OUTCOME_UNKNOWN", "An unresolved MT5 intent requires broker reconciliation")
+
+    async def _recover_pending(self):
+        pending = self._db.execute(
+            "SELECT i.intent,r.request,r.position_id,r.recorded_ns,r.clock_offset_ns "
+            "FROM market_intents i LEFT JOIN market_intent_recovery r USING (scope,intent) "
+            "WHERE i.scope=? AND i.pending=1", (self._scope,)
+        ).fetchone()
+        if pending is None:
+            return
+        key, encoded, position_id, recorded_ns, offset_ns = pending
+        if encoded is None:
+            raise MT5GatewayError("OUTCOME_UNKNOWN", "Legacy MT5 intent requires exact broker reconciliation")
+        try:
+            request = json.loads(encoded)
+            symbol, client_id, side = request["symbol"], request["comment"], request["type"]
+            lots = number(request["volume"])
+            ack = await self.gateway.request("submission_outcome", {"request_key": key})
+            native = ack["request"]
+            exact_fields = ("action", "symbol", "type", "magic", "comment")
+            if (not isinstance(native, dict) or key != f"mt5:{self.config.profile.login}:{self.config.magic}:{client_id}"
+                    or request["magic"] != self.config.magic or request["action"] != 1
+                    or side not in SIDES.values() or symbol not in self._contracts or lots <= 0
+                    or any(native[k] != request[k] for k in exact_fields)
+                    or number(native["volume"]) != lots
+                    or native.get("position", 0) != request.get("position", 0)):
+                raise ValueError("Journaled MT5 receipt differs from the original intent")
+            receipt = _LiveMarketReceipt(symbol, client_id, self.config.magic, lambda *_: None)
+            raw = await self._confirm(ack, symbol, side, lots, position_id, receipt)
+            outcome = raw
+            if raw.time_ns is not None and self.broker_clock is not None:
+                clock_hour_ns = 3_600_000_000_000
+                if (type(offset_ns) is not int or offset_ns % clock_hour_ns
+                        or abs(offset_ns) > 14 * clock_hour_ns or type(recorded_ns) is not int):
+                    raise ValueError("Original broker clock was not verified")
+
+                def recovered_utc(stamp):
+                    utc_ns = stamp - offset_ns
+                    if not (0 < utc_ns <= time.time_ns()
+                            and recorded_ns - 30_000_000_000 <= utc_ns <= recorded_ns + 300_000_000_000):
+                        raise ValueError("Broker time differs from the recorded submission clock")
+                    return utc_ns
+                outcome = self._map_outcome_time(raw, recovered_utc)
+            self._settle(key, client_id, outcome, raw_outcome=raw if self.broker_clock is not None else None)
+            LOG.info("Recovered MT5 submission from durable receipt and native facts (status=%s)", outcome.status)
+        except (ValueError, TypeError, KeyError, sqlite3.Error, MT5GatewayError, ExceptionGroup) as error:
+            raise MT5GatewayError("OUTCOME_UNKNOWN", "Exact MT5 submission recovery is incomplete") from error
 
     async def _recover_position(self, pos):
         error = MT5GatewayError("UNPROVEN_POSITION", "MT5 position and settled strategy orders must reconcile")
@@ -340,9 +397,12 @@ class MT5MarketExecution:
                                  (self._scope, outcome.order_id, client_id))
                 if raw_outcome is not None:
                     self._save_broker_times(raw_outcome, outcome)
-            if self._db.execute("UPDATE market_intents SET pending = 0 WHERE scope = ? AND intent = ?",
-                                (self._scope, request_key)).rowcount != 1:
+            if self._db.execute(
+                    "UPDATE market_intents SET pending = 0 WHERE scope = ? AND intent = ? AND pending = 1",
+                    (self._scope, request_key)).rowcount != 1:
                 raise RuntimeError("MT5 intent result could not be durably recorded")
+            self._db.execute("DELETE FROM market_intent_recovery WHERE scope=? AND intent=?",
+                             (self._scope, request_key))
             self._db.execute("COMMIT")
         except BaseException:
             self._db.execute("ROLLBACK")
@@ -359,10 +419,17 @@ class MT5MarketExecution:
         )
         self._db.executemany("INSERT INTO confirmed_broker_times VALUES (?, ?, ?, ?, ?, ?)", rows)
 
-    def _record(self, request_key):
+    def _record(self, request_key, request, position_id, recorded_ns, offset_ns):
+        self._db.execute("BEGIN IMMEDIATE")
         try:
             self._db.execute("INSERT INTO market_intents VALUES (?, ?, 1)", (self._scope, request_key))
-        except sqlite3.IntegrityError as error:
+            self._db.execute("INSERT INTO market_intent_recovery VALUES (?, ?, ?, ?, ?, ?)",
+                             (self._scope, request_key, json.dumps(request), position_id, recorded_ns, offset_ns))
+            self._db.execute("COMMIT")
+        except BaseException as error:
+            self._db.execute("ROLLBACK")
+            if not isinstance(error, sqlite3.IntegrityError):
+                raise
             self._require_clear()
             raise DuplicateMT5Intent("Duplicate MT5 client order ID") from error
 
@@ -410,7 +477,7 @@ class MT5MarketExecution:
         return positive_id(pos.get("ticket"))
 
     async def submit(self, symbol, side, quantity, tif, client_id, *, position_id=None,
-                     on_submitted=None, on_placed=None, on_confirmed=None):
+                     on_submitted=None, on_placed=None, on_confirmed=None, on_submit_response=None):
         if (not isinstance(client_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,31}", client_id)
                 or side not in SIDES or tif not in FILLINGS):
             raise ValueError("Exact client order ID, market side and IOC/FOK required")
@@ -433,14 +500,13 @@ class MT5MarketExecution:
                 if position_id is not None:
                     request["position"] = await self._close_ticket(symbol, native_side, lots, position_id)
                 request_key = f"mt5:{self.config.profile.login}:{self.config.magic}:{client_id}"
-                if self.broker_clock is not None:
-                    self.broker_clock.require_ready()
+                offset_ns = self.broker_clock.verified_offset_ns() if self.broker_clock is not None else None
             except MT5PreSendError:
                 raise
             except MT5GatewayError as error:
                 # Failed before the intent was journaled and before any send: provably not sent.
                 raise MT5PreSendError(error.code, str(error)) from error
-            self._record(request_key)
+            self._record(request_key, request, position_id, time.time_ns(), offset_ns)
             try:
                 if on_submitted is not None:
                     on_submitted()
@@ -451,7 +517,27 @@ class MT5MarketExecution:
 
                 receipt = _LiveMarketReceipt(symbol, client_id, self.config.magic, publish_placed)
                 self._live_receipt = receipt
-                reply = await self.gateway.request("send", {"request_key": request_key, "request": request})
+                params = {"request_key": request_key, "request": request}
+                if on_submit_response is not None:
+                    params["with_receipt_provenance"] = True
+                reply = await self.gateway.request("send", params)
+                if (on_submit_response is not None and isinstance(reply, dict)
+                        and reply.get("receipt_provenance") == "native"
+                        and type(reply.get("retcode")) is int and reply["retcode"] in ACKNOWLEDGED
+                        and type(reply.get("order")) is int and reply["order"] > 0
+                        and type(reply.get("deal", 0)) is int and reply.get("deal", 0) >= 0):
+                    # The strategy's submit clock uses the same process monotonic domain.
+                    monotonic = (time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+                                 if hasattr(time, "CLOCK_MONOTONIC") else time.monotonic_ns())
+                    observed_at = time.time_ns()
+                    try:
+                        on_submit_response(
+                            dict(client_order_id=client_id, symbol=symbol, venue_order_id=reply["order"],
+                                 deal_id=reply.get("deal", 0), retcode=reply["retcode"]),
+                            observed_mono_ns=monotonic, observed_ts_ns=observed_at,
+                        )
+                    except Exception:
+                        LOG.exception("Failed to record MT5 submission response observation")
                 outcome = await self._confirm(reply, symbol, native_side, lots, position_id, receipt)
                 receipt.terminal_observed = True
                 async with receipt.cancel_lock:
@@ -469,10 +555,10 @@ class MT5MarketExecution:
                     if not closed_market:
                         self._settle(request_key, client_id, outcome, raw_outcome=raw_outcome)
             except asyncio.CancelledError:
-                await self.gateway.close()
+                await self.gateway.close(notify_loss=True)
                 raise
             except Exception as error:
-                await self.gateway.close()
+                await self.gateway.close(notify_loss=True)
                 raise MT5GatewayError("OUTCOME_UNKNOWN", "Reconcile broker tickets before further submission") from error
             finally:
                 self._live_receipt = None
@@ -524,15 +610,15 @@ class MT5MarketExecution:
                 if error.code in {"EA_UNAVAILABLE", "NOT_SENT", "READ_ONLY"}:
                     return f"MT5 refused cancellation ({error.code})"
                 receipt.cancel_unknown = True
-                await self.gateway.close()
+                await self.gateway.close(notify_loss=True)
                 raise MT5GatewayError("OUTCOME_UNKNOWN", "Reconcile the MT5 cancellation before further submission") from error
             except asyncio.CancelledError:
                 receipt.cancel_unknown = True
-                await self.gateway.close()
+                await self.gateway.close(notify_loss=True)
                 raise
             except Exception as error:
                 receipt.cancel_unknown = True
-                await self.gateway.close()
+                await self.gateway.close(notify_loss=True)
                 raise MT5GatewayError("OUTCOME_UNKNOWN", "Reconcile the MT5 cancellation before further submission") from error
 
     def _live_utc(self, source_ns, before_send):
@@ -544,9 +630,10 @@ class MT5MarketExecution:
         return stamp
 
     def _normalize_outcome(self, outcome, before_send):
-        def to_utc(source_ns):
-            return self._live_utc(source_ns, before_send)
+        return self._map_outcome_time(outcome, lambda source_ns: self._live_utc(source_ns, before_send))
 
+    @staticmethod
+    def _map_outcome_time(outcome, to_utc):
         if outcome.time_ns is None:
             return outcome
         return replace(outcome, time_ns=to_utc(outcome.time_ns),

@@ -206,6 +206,37 @@ def test_market_open_has_exact_native_facts(tmp_path):
     run_case(tmp_path, scenario)
 
 
+@pytest.mark.parametrize("provenance,retcode,expected", [
+    ("native", 10008, True), ("native", 10009, True), ("native", 10010, True),
+    ("journal", 10009, False), (None, 10009, False), ("native", 10006, False),
+])
+def test_submit_response_observation_precedes_history_and_rejects_replays(tmp_path, provenance, retcode, expected):
+    async def scenario(config, calls):
+        observed = []
+
+        def observe(proof, *, observed_mono_ns, observed_ts_ns):
+            assert not any(op in {"history_orders", "deals"} for op, _ in calls)
+            assert observed_mono_ns > 0 and observed_ts_ns > 0
+            observed.append(proof)
+
+        async with MT5MarketExecution(config) as execution:
+            calls.clear()
+            result = await execution.submit("BTCUSD", "BUY", Decimal("0.02"), "IOC", "C01",
+                                            on_submit_response=observe)
+            assert result.status == ("REJECTED" if retcode == 10006 else "FILLED")
+        assert bool(observed) is expected
+        assert next(params for op, params in calls if op == "send")["with_receipt_provenance"] is True
+        if expected:
+            assert observed == [dict(client_order_id="C01", symbol="BTCUSD", venue_order_id=77,
+                                     deal_id=78, retcode=retcode)]
+
+    reply = dict(retcode=retcode, order=77 if retcode != 10006 else 0,
+                 deal=78 if retcode != 10006 else 0)
+    if provenance is not None:
+        reply["receipt_provenance"] = provenance
+    run_case(tmp_path, scenario, replies={"send": reply})
+
+
 def test_close_uses_current_ticket_and_refuses_foreign_or_oversize_orders(tmp_path):
     positions = [dict(identifier=999, ticket=4321, symbol="BTCUSD", type=0,
                       volume="0.02", magic=123),
@@ -273,11 +304,25 @@ def test_positions_query_recovers_on_retry(tmp_path):
 @pytest.mark.parametrize("replies", [{"send": None}, {"deals": []}, {"send": {"retcode": 10012}}])
 def test_ambiguous_submission_blocks_replay_and_fresh_ids_after_restart(tmp_path, replies):
     async def scenario(config, calls):
+        import sqlite3
+
+        pending_on_loss = []
+
+        def on_stream_loss():
+            with sqlite3.connect(config.intent_path) as db:
+                pending_on_loss.append(db.execute("SELECT pending FROM market_intents").fetchall())
+
         async with MT5MarketExecution(config) as execution:
+            execution.gateway.watch_stream_loss(on_stream_loss)
             with pytest.raises(MT5GatewayError, match="OUTCOME_UNKNOWN"):
                 await execution.submit("BTCUSD", "BUY", Decimal("0.02"), "IOC", "C01")
+            assert pending_on_loss == [[(1,)]]
+            with pytest.raises(MT5GatewayError, match="DISCONNECTED"):
+                await execution.gateway.request("account")
             with pytest.raises(MT5GatewayError, match="OUTCOME_UNKNOWN"):
-                await execution.submit("BTCUSD", "BUY", Decimal("0.02"), "IOC", "C01")
+                await execution.submit("BTCUSD", "BUY", Decimal("0.02"), "IOC", "C02")
+        with sqlite3.connect(config.intent_path) as db:
+            assert db.execute("SELECT pending FROM market_intents").fetchall() == [(1,)]
         with pytest.raises(MT5GatewayError, match="OUTCOME_UNKNOWN"):
             async with MT5MarketExecution(config):
                 pytest.fail("unknown intent must prevent reconnect from arming execution")
