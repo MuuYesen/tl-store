@@ -2,13 +2,16 @@
 
 import asyncio
 from collections.abc import Callable
+from contextlib import closing
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
-import logging
-from pathlib import Path
 import json
+import logging
+import os
+from pathlib import Path
 import re
 import sqlite3
+import sys
 import time
 
 from nautilus_trader.model import AssetClass, ClientOrderId
@@ -30,6 +33,214 @@ DEFINITIVE_REFUSALS = frozenset({10004, 10006, 10013, 10014, 10015, 10016, 10017
 ACKNOWLEDGED = frozenset({10008, 10009, 10010})
 CANCEL_REFUSALS = DEFINITIVE_REFUSALS | {10023, 10029, 10035}
 WORKING_ORDER_STATES = {1, 3}  # PLACED or PARTIAL
+
+RECOVERY_STATE_NAME = "pending-recovery-wait.json"
+RECOVERY_BASE_DELAY_S = 60
+RECOVERY_MAX_DELAY_S = 900
+RECOVERY_POLL_S = 5
+RECOVERY_REMIND_S = 300
+_COMMENT_LIMIT = 200
+ABSENCE_GRACE_NS = 300_000_000_000
+WINDOW_PAD_S = 60
+MAX_WINDOW_S = 31 * 86400
+
+
+def backoff_delay(failures):
+    """Seconds to wait after ``failures`` consecutive failed recoveries of the same intent set."""
+    if type(failures) is not int or failures < 1:
+        return 0
+    return min(RECOVERY_MAX_DELAY_S, RECOVERY_BASE_DELAY_S * 2 ** min(failures - 1, 16))
+
+
+def pending_intents(db_path, scope):
+    """Unresolved intent ids from the strategy ledger (read-only); empty when unreadable or none."""
+    try:
+        with closing(sqlite3.connect(f"file:{Path(db_path)}?mode=ro", uri=True, timeout=1)) as db:
+            rows = db.execute(
+                "SELECT intent FROM market_intents WHERE scope = ? AND pending = 1 ORDER BY intent", (scope,)
+            ).fetchall()
+    except (sqlite3.Error, OSError):
+        return ()
+    return tuple(sorted(row[0] for row in rows))
+
+
+def _load_recovery_state(root):
+    try:
+        state = json.loads((Path(root) / RECOVERY_STATE_NAME).read_text())
+        intents = tuple(state["intents"])
+        if (not intents or not all(isinstance(i, str) for i in intents)
+                or type(state["failures"]) is not int or not isinstance(state["last_failure"], (int, float))):
+            return None
+        return dict(intents=intents, failures=state["failures"], last_failure=float(state["last_failure"]))
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def record_recovery_failure(root, intents, now=None):
+    """Count one more failed recovery; reset the count when the intent set changed. Returns the count."""
+    intents = tuple(sorted(intents))
+    if not intents:
+        return 0
+    previous = _load_recovery_state(root)
+    failures = previous["failures"] + 1 if previous and previous["intents"] == intents else 1
+    path = Path(root) / RECOVERY_STATE_NAME
+    temporary = path.with_name(RECOVERY_STATE_NAME + ".tmp")
+    try:
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as handle:
+            json.dump(dict(intents=list(intents), failures=failures,
+                           last_failure=time.time() if now is None else now), handle)
+        os.replace(temporary, path)
+    except OSError:
+        pass
+    return failures
+
+
+def clear_recovery_wait_state(root):
+    try:
+        (Path(root) / RECOVERY_STATE_NAME).unlink()
+    except OSError:
+        pass
+
+
+def _stderr(message):
+    print(message, file=sys.stderr, flush=True)
+
+
+def wait_if_unchanged(root, db_path, scope, *, now=time.time, sleep=time.sleep, log=None):
+    """Hold startup while the same unresolved intent set already failed recovery, up to the backoff.
+
+    Returns the seconds waited. Returns as soon as the unresolved set changes (operator reconciled),
+    so a settled intent starts immediately. After the backoff elapses the caller retries the exact
+    recovery once (state is kept; a failure raises the count).
+    """
+    log = log or _stderr
+    state = _load_recovery_state(root)
+    if state is None:
+        return 0
+    current = pending_intents(db_path, scope)
+    if current != state["intents"]:
+        clear_recovery_wait_state(root)
+        return 0
+    started = now()
+    deadline = state["last_failure"] + backoff_delay(state["failures"])
+    log(f"MT5 strategy waiting for manual reconciliation (intent {', '.join(current)}): execution client "
+        f"stays disconnected, no order is submitted; failed {state['failures']} time(s), next recovery "
+        f"attempt in {max(0, int(deadline - started))}s unless the intent is reconciled sooner")
+    reminded = started
+    while now() < deadline:
+        sleep(RECOVERY_POLL_S)
+        if pending_intents(db_path, scope) != current:
+            log("MT5 strategy unresolved intent set changed; starting now")
+            clear_recovery_wait_state(root)
+            break
+        if now() - reminded >= RECOVERY_REMIND_S:
+            reminded = now()
+            log(f"MT5 strategy still waiting for manual reconciliation (intent {', '.join(current)}); "
+                f"next recovery attempt in {max(0, int(deadline - now()))}s")
+    return now() - started
+
+
+def _ack_summary(ack):
+    if not isinstance(ack, dict):
+        return None
+    comment = ack.get("comment")
+    return dict(retcode=ack.get("retcode"),
+                comment=comment[:_COMMENT_LIMIT] if isinstance(comment, str) else None,
+                order=ack.get("order"), deal=ack.get("deal"))
+
+
+def describe_recovery_failure(intents, ack, cause):
+    """One log line naming the intent, the gateway answer and what the operator must do."""
+    if ack is None:
+        gateway = "gateway answer: none usable"
+    else:
+        gateway = (f"gateway retcode={ack['retcode']} comment={ack['comment']!r} "
+                   f"order={ack['order']} deal={ack['deal']}")
+    reason = f"{type(cause).__name__}: {cause}" if cause is not None else "unknown"
+    return (f"MT5 pending-intent recovery FAILED: intent={', '.join(intents) or 'unknown'} {gateway} "
+            f"cause={reason}. Execution client stays disconnected (OUTCOME_UNKNOWN): no order is "
+            f"submitted and the intent is not settled automatically. Manual broker reconciliation "
+            f"required: check broker orders/deals by the intent's comment, then settle only that "
+            f"intent in the strategy ledger (broker-intents.sqlite).")
+
+
+def _history_rows(value):
+    if not isinstance(value, list) or not all(isinstance(row, dict) for row in value):
+        raise ValueError("Unexpected broker history shape")
+    return value
+
+
+async def resolve_undetermined(request, ack, request_key, recovery, *, now_ns=None, log=None):
+    """Return ``ack`` or an equivalent verified-by-broker-history ack for an undetermined answer.
+
+    ``recovery`` is ``(recorded_ns, clock_offset_ns)`` of the journaled intent. Never raises for a
+    history problem: any doubt returns the original ack, which keeps the intent unresolved.
+    """
+    log = log or LOG.info
+    now_ns = time.time_ns() if now_ns is None else now_ns
+    if (not isinstance(ack, dict) or type(ack.get("retcode")) is not int
+            or ack["retcode"] in DEFINITIVE_REFUSALS or ack["retcode"] in ACKNOWLEDGED
+            or ack.get("order", 0) != 0 or ack.get("deal", 0) != 0):
+        return ack
+    native = ack.get("request")
+    retcode = ack["retcode"]
+    try:
+        recorded_ns, offset_ns = recovery
+        if type(recorded_ns) is not int or type(offset_ns) is not int:
+            raise ValueError("Original broker clock was not recorded")
+        symbol, client_id, magic = native["symbol"], native["comment"], native["magic"]
+        start = (recorded_ns + offset_ns) / 1e9 - WINDOW_PAD_S
+        end = (now_ns + offset_ns) / 1e9 + WINDOW_PAD_S
+        if not 0 < end - start <= MAX_WINDOW_S:
+            raise ValueError("Recovery window out of range")
+        window = {"start": start, "end": end}
+        orders = _history_rows(await request("history_orders", dict(window)))
+        deals = _history_rows(await request("deals", dict(window)))
+        mine = lambda row: (row.get("comment") == client_id and row.get("magic") == magic
+                            and row.get("symbol") == symbol)
+        found = [row for row in orders if mine(row)]
+        found_deals = [row for row in deals if mine(row)]
+        if len(found) == 1:
+            ticket = found[0]["ticket"]
+            if type(ticket) is not int or ticket <= 0:
+                raise ValueError("Invalid broker order ticket")
+            related = [row["ticket"] for row in found_deals if row.get("order") == ticket]
+            if any(row.get("order") != ticket for row in found_deals):
+                raise ValueError("Deals with the intent comment belong to another order")
+            log(f"MT5 undetermined gateway answer (retcode={retcode}) for intent {request_key}: broker history "
+                f"shows exactly one order {ticket} with the intent comment (state={found[0].get('state')}); "
+                f"verifying it against the original intent")
+            return dict(ack, retcode=10009, order=ticket, deal=related[0] if len(related) == 1 else 0)
+        if found or found_deals:
+            raise ValueError("Ambiguous broker history for the intent comment")
+        if now_ns - recorded_ns < ABSENCE_GRACE_NS:
+            raise ValueError("Submission too recent to treat absence from history as final")
+        hello = await request("hello")
+        if not isinstance(hello, dict) or hello.get("connected") is not True:
+            raise ValueError("Terminal is not connected to the broker")
+        if any(mine(row) for row in _history_rows(await request("orders"))):
+            raise ValueError("A working order carries the intent comment")
+        log(f"MT5 undetermined gateway answer (retcode={retcode}) for intent {request_key}: terminal connected, "
+            f"broker order and deal history from the submission time carry no record of the intent; "
+            f"recording it as not executed")
+        return dict(ack, retcode=10006, order=0, deal=0)
+    except Exception as error:
+        log(f"MT5 undetermined gateway answer (retcode={retcode}) for intent {request_key} could not be "
+            f"resolved from broker history ({type(error).__name__}: {error}); intent stays unresolved")
+        return ack
+
+
+def _log_and_record_recovery_failure(intent_path, scope, last_ack, cause):
+    intents = pending_intents(intent_path, scope)
+    LOG.error(describe_recovery_failure(intents, last_ack, cause))
+    failures = record_recovery_failure(Path(intent_path).parent, intents)
+    if failures > 1:
+        LOG.warning(
+            f"MT5 pending-intent recovery failed {failures} consecutive times for the same "
+            f"intent; next start waits {backoff_delay(failures)}s (waiting for manual "
+            f"reconciliation, intent {', '.join(intents)})"
+        )
 
 
 @dataclass(frozen=True)
@@ -275,15 +486,20 @@ class MT5MarketExecution:
             "WHERE i.scope=? AND i.pending=1", (self._scope,)
         ).fetchone()
         if pending is None:
+            clear_recovery_wait_state(self.config.intent_path.parent)
             return
         key, encoded, position_id, recorded_ns, offset_ns = pending
         if encoded is None:
-            raise MT5GatewayError("OUTCOME_UNKNOWN", "Legacy MT5 intent requires exact broker reconciliation")
+            error = MT5GatewayError("OUTCOME_UNKNOWN", "Legacy MT5 intent requires exact broker reconciliation")
+            _log_and_record_recovery_failure(self.config.intent_path, self._scope, None, error)
+            raise error
+        last_ack = None
         try:
             request = json.loads(encoded)
             symbol, client_id, side = request["symbol"], request["comment"], request["type"]
             lots = number(request["volume"])
             ack = await self.gateway.request("submission_outcome", {"request_key": key})
+            last_ack = _ack_summary(ack)
             native = ack["request"]
             exact_fields = ("action", "symbol", "type", "magic", "comment")
             if (not isinstance(native, dict) or key != f"mt5:{self.config.profile.login}:{self.config.magic}:{client_id}"
@@ -293,6 +509,9 @@ class MT5MarketExecution:
                     or number(native["volume"]) != lots
                     or native.get("position", 0) != request.get("position", 0)):
                 raise ValueError("Journaled MT5 receipt differs from the original intent")
+            ack = await resolve_undetermined(
+                self.gateway.request, ack, key, (recorded_ns, offset_ns), now_ns=time.time_ns(),
+            )
             receipt = _LiveMarketReceipt(symbol, client_id, self.config.magic, lambda *_: None)
             raw = await self._confirm(ack, symbol, side, lots, position_id, receipt)
             outcome = raw
@@ -310,8 +529,10 @@ class MT5MarketExecution:
                     return utc_ns
                 outcome = self._map_outcome_time(raw, recovered_utc)
             self._settle(key, client_id, outcome, raw_outcome=raw if self.broker_clock is not None else None)
+            clear_recovery_wait_state(self.config.intent_path.parent)
             LOG.info("Recovered MT5 submission from durable receipt and native facts (status=%s)", outcome.status)
         except (ValueError, TypeError, KeyError, sqlite3.Error, MT5GatewayError, ExceptionGroup) as error:
+            _log_and_record_recovery_failure(self.config.intent_path, self._scope, last_ack, error)
             raise MT5GatewayError("OUTCOME_UNKNOWN", "Exact MT5 submission recovery is incomplete") from error
 
     async def _recover_position(self, pos):
