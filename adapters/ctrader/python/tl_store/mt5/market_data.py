@@ -209,9 +209,11 @@ class MT5DataClientFactory(DataClientFactory):
         self.qualification_only = qualification_only
         self.expected_currency = expected_currency
         self.on_stream_loss = on_stream_loss
+        self.data_client = None  # the client last created; read ``.instrument_status`` for status fields/session window
 
     def create(self, *, name, config, cache, clock):
-        return MT5DataClient(name=name, config=config, cache=cache, clock=clock, venue=Venue("MT5"),
+        self.data_client = MT5DataClient(name=name, config=config, cache=cache, clock=clock, venue=Venue("MT5"),
                              options=self.options, asset_class=self.asset_class,
                              qualification_only=self.qualification_only, expected_currency=self.expected_currency,
                              on_stream_loss=self.on_stream_loss)
+        return self.data_client

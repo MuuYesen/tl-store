@@ -106,3 +106,19 @@ def test_report_unavailable_pushes_none_then_recovers_without_inventing_closed()
         assert h.pushed[-1].action == m.MarketStatusAction.TRADING
         await h.feed.shutdown()
     asyncio.run(scenario())
+
+
+def test_data_factory_exposes_the_client_it_created_for_status_wiring():
+    from nautilus_trader.common import Cache, Clock
+    from nautilus_trader.config import DataClientConfig as MarketDataClientConfig
+    from nautilus_trader.model import AssetClass
+    from tl_store.mt5.gateway import GatewayProfile
+    from tl_store.mt5.market_data import MT5DataClientFactory
+    from tl_store.mt5.readonly import MT5ReadOnlyConfig
+
+    profile = GatewayProfile("ws://127.0.0.1:1", 1, "S", True, ("BTCUSD",))
+    factory = MT5DataClientFactory(MT5ReadOnlyConfig(profile, "t" * 32), AssetClass.CRYPTOCURRENCY, qualification_only=True)
+    assert factory.data_client is None
+    client = factory.create(name="MT5", config=MarketDataClientConfig(), cache=Cache(), clock=Clock.new_test())
+    assert factory.data_client is client and client.instrument_status.fields(INSTRUMENT) is None
+    assert client.instrument_status.session_window("BTCUSD") is None
