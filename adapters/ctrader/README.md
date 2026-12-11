@@ -26,6 +26,22 @@ TL行情编译使用准确的券商品种名和元数据确认标的及资产类
 
 持仓及费用必须来自权威事实，不能用余额替代权益、缺费补0或猜测仓位。`require_flat_on_connect` 是明确准入政策；指定平仓须核归属、路由和数量，普通反向单不自动等于hedged平仓。
 
+### 品种交易状态（InstrumentStatus，候选未发布，随 tl-store 合并发版）
+
+数据客户端实现 Nautilus `subscribe_instrument_status`：订阅（含重连后重新订阅）先推当前状态，之后在周日程边界即时推送转换，并每5分钟重读 `symbol_details` 以接受 `tradingMode`、日程、假日变更（不依赖 `ProtoOASymbolChangedEvent`）。状态完全由券商 `schedule`（自周日00:00起的墙钟秒，`scheduleTimeZone`，含夏令时）、`holiday`（`holidayDate`天数、可年度循环、当日 `startSecond`／`endSecond`，二者皆0为整日，按假日自带时区）和 `tradingMode` 推导，实现见 `market_status.py`，无本地硬编码时段。
+
+| 券商状态 | action | is_trading | is_quoting |
+| --- | --- | --- | --- |
+| 日程外／假日 | `CLOSE` | false | false |
+| 日程内，`ENABLED` | `TRADING` | true | true |
+| 日程内，`DISABLED_*` | `HALT` | false | true |
+| 日程内，`CLOSE_ONLY_MODE` | `PAUSE` | false | true |
+| 无日程或不可读 | `NONE` | 未设 | 未设 |
+
+`ts_event` 为状态真实开始的日程边界（如周五收盘时刻），日程窗口之外取评估时刻，因此重连重推同一状态不会改变其事件时间。`reason` 记录原因（含假日名称），`trading_event` 为稳定短码。通用日志字段 `StatusSnapshot.fields()`／`InstrumentStatusFeed.fields(instrument_id)` 给出与 Nautilus 同名字段，仅在日程可知下一次开市时附加 `next_open_ns`。`tradingMode` 的 1／2／3 沿用既有原生下单闸门（只有 `CLOSE_ONLY_MODE` 允许平仓）；官方协议注释对 `DISABLED_WITHOUT_PENDINGS_EXECUTION` 与 `CLOSE_ONLY_MODE` 的说明互相矛盾，以原生闸门为准，Demo 实测前不改。
+
+休市或 `HALT` 时执行端在 `OrderSubmitted` 后以 `OrderRejected`（原因以 `MARKET_CLOSED` 开头，不发往券商）回报；`CLOSE_ONLY_MODE` 只拒绝非减仓单。日程缺失或不可读不拦截，由券商裁决。Windows 需 `tzdata`（已作为平台依赖声明）。
+
 ## 构建与验证
 
 常规构建、测试和平台资格统一见[根目录说明](../../README.md#build-and-test)。保持Cargo.lock、许可、原生身份和RECORD一致，不给旧二进制换版本标签。Windows／Linux ARM64构建成功不等于实际运行验证。

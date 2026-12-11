@@ -23,6 +23,8 @@ class CTraderDataClient(MarketDataClient):
         from .depth import DepthProjection
         self._depth = DepthProjection(self)
         self._depth_modes, self._depth_books = self._depth.modes, self._depth.books
+        from .status_feed import InstrumentStatusFeed
+        self.instrument_status = InstrumentStatusFeed(self)
 
     async def _connect(self):
         try:
@@ -51,6 +53,8 @@ class CTraderDataClient(MarketDataClient):
             primary=error
         try:
             if self.transport:
+                feed=getattr(self,'instrument_status',None)
+                if feed is not None:self.background_errors.extend(await feed.shutdown())
                 depth=getattr(self,'_depth',None)
                 if depth is not None:
                     try:self.background_errors.extend(await depth.shutdown())
@@ -182,3 +186,9 @@ class CTraderDataClient(MarketDataClient):
 
     async def _subscribe_instrument(self, command):
         self._handle_instrument(self._spec(command.instrument_id).instrument)
+
+    async def _subscribe_instrument_status(self, command):
+        await self.instrument_status.subscribe(self._spec(command.instrument_id))
+
+    async def _unsubscribe_instrument_status(self, command):
+        await self.instrument_status.unsubscribe(self._spec(command.instrument_id))
