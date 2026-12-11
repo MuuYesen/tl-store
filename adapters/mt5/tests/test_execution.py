@@ -24,6 +24,10 @@ DEAL = dict(ticket=78, order=77, symbol="BTCUSD", type=0, entry=0, position_id=9
             volume="0.02", price="61000.00", commission="-0.10", fee="0", time_msc=1001)
 
 
+OPEN_SESSIONS = dict(symbol="BTCUSD", trade_mode=4, server_offset_s=0, quote=[[[0, 86400]]] * 7,
+                     trade=[[[0, 86400]]] * 7, gateway_received_ns=1)
+
+
 def run_case(tmp_path, scenario, *, positions=(), replies=None, margin=2, gap_after_send=False, emit_quotes=False, clock_facts=False, close_history=False, uncalibrated_history=False, transactions=(), broker=None):
     replies = replies or {}
     calls = []
@@ -50,6 +54,7 @@ def run_case(tmp_path, scenario, *, positions=(), replies=None, margin=2, gap_af
                                 margin_mode=margin, currency="USD", trade_allowed=True, equity="100.00",
                                 margin="0", margin_free="100.00"),
                 "symbols": [CONTRACT],
+                "symbol_sessions": dict(OPEN_SESSIONS),
                 "subscribe": dict(symbols=["BTCUSD"], execution=True, active_ea_symbols=["BTCUSD"]),
                 "orders": [],
                 "send": dict(retcode=10009, order=77, deal=78),

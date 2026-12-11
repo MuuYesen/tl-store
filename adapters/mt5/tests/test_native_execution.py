@@ -621,3 +621,46 @@ def test_combined_account_rejects_a_timestamp_outside_its_request(tmp_path):
             await client._disconnect()
 
     run_case(tmp_path, scenario, clock_facts=True, broker=broker)
+
+
+def closed_sessions(op, params, default):
+    if op == "symbol_sessions":
+        return dict(default, trade=[[]] * 7, quote=[[]] * 7)
+    return default
+
+
+def test_closed_market_rejects_with_submitted_first_and_never_reaches_the_broker(tmp_path):
+    async def scenario(config, calls):
+        client, orders = native_client(config)
+        outputs = observe_native_outputs(client)
+        try:
+            await client._connect()
+            await client._submit_order(buy(orders, "C01"))
+            names = [name for name, _ in outputs]
+            assert names[-2:] == ["generate_order_submitted", "generate_order_rejected"]
+            reason = outputs[-1][1][1]
+            assert reason.startswith("MARKET_CLOSED")
+            assert outputs[-1][1][3] is False
+            assert not any(op == "send" for op, _ in calls)
+        finally:
+            await client._disconnect()
+    run_case(tmp_path, scenario, clock_facts=True, broker=closed_sessions)
+
+
+def test_unreadable_session_report_never_blocks_the_order(tmp_path):
+    def unavailable(op, params, default):
+        if op == "symbol_sessions":
+            return "SILENT"
+        return default
+
+    async def scenario(config, calls):
+        client, orders = native_client(config)
+        outputs = observe_native_outputs(client)
+        try:
+            await client._connect()
+            await client._submit_order(buy(orders, "C01"))
+            assert [name for name, _ in outputs][-1] == "generate_order_filled"
+            assert sum(op == "send" for op, _ in calls) == 1
+        finally:
+            await client._disconnect()
+    run_case(tmp_path, scenario, clock_facts=True, broker=unavailable)

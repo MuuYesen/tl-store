@@ -10,6 +10,7 @@ from nautilus_trader.model import Cfd, Currency, InstrumentId, Price, Quantity, 
 from .broker_clock import MT5BrokerClock
 from .gateway import MT5GatewayError, SYMBOL
 from .readonly import MT5ReadOnlyCollector, MT5ReadOnlyConfig
+from .status_feed import InstrumentStatusFeed
 
 
 def number(value):
@@ -112,6 +113,10 @@ class MT5DataClient(MarketDataClient):
         self._mt5_reader = None
         self._mt5_contracts = {}
         self._mt5_symbols = set()
+        self.instrument_status = InstrumentStatusFeed(self, self._session_report)
+
+    async def _session_report(self, name):
+        return await self._mt5_source.gateway.request("symbol_sessions", {"symbol": name})
 
     async def _connect(self):
         if self._qualification_only:
@@ -138,6 +143,7 @@ class MT5DataClient(MarketDataClient):
             raise
 
     async def _disconnect(self):
+        await self.instrument_status.shutdown()
         reader, source = self._mt5_reader, self._mt5_source
         self._mt5_reader = self._mt5_source = self._mt5_projector = None
         self._mt5_symbols.clear()
@@ -164,6 +170,17 @@ class MT5DataClient(MarketDataClient):
         if name in self._mt5_symbols and command.instrument_id == self._mt5_contracts[name].instrument.id:
             await self._mt5_source.gateway.request("unsubscribe", {"symbols": [name]})
             self._mt5_symbols.remove(name)
+
+    async def _subscribe_instrument_status(self, command):
+        name = command.instrument_id.symbol.value
+        if name not in self._mt5_contracts or command.instrument_id != self._mt5_contracts[name].instrument.id:
+            raise ValueError("The instrument is outside this MT5 data client")
+        await self.instrument_status.subscribe(name)
+
+    async def _unsubscribe_instrument_status(self, command):
+        name = command.instrument_id.symbol.value
+        if name in self._mt5_contracts and command.instrument_id == self._mt5_contracts[name].instrument.id:
+            await self.instrument_status.unsubscribe(name)
 
     async def _read_mt5(self):
         try:

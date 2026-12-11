@@ -14,10 +14,12 @@ from .broker_clock import MT5BrokerClock
 from .execution import DuplicateMT5Intent, MT5ExecutionConfig, MT5PreSendError, MT5MarketExecution
 from .gateway import MT5GatewayError
 from .market_data import number
+from .market_status import order_block_reason
 from .reconciliation import MT5Reconciler
 
 
 LOG = logging.getLogger(__name__)
+SESSION_CACHE_SECONDS = 15
 
 
 class MT5ExecutionClient(ExecutionClient):
@@ -33,6 +35,7 @@ class MT5ExecutionClient(ExecutionClient):
         self._reconciler = None
         self._account_observation_task = None
         self._account_observation_needed = False
+        self._sessions = {}  # symbol -> (monotonic expiry, gateway session report)
 
     async def _connect(self):
         if self.qualification_only:
@@ -70,6 +73,7 @@ class MT5ExecutionClient(ExecutionClient):
     async def _disconnect(self):
         transport, self.transport = self.transport, None
         self._reconciler = None
+        self._sessions.clear()
         task, self._account_observation_task = self._account_observation_task, None
         self._account_observation_needed = False
         if task is not None:
@@ -348,6 +352,17 @@ class MT5ExecutionClient(ExecutionClient):
             raise ValueError("Position-targeted MT5 orders must be reduce-only")
         return symbol, order.side.name, order.quantity.as_decimal(), order.time_in_force.name, position_id
 
+    async def _market_closed_reason(self, symbol, reduce_only):
+        """Why the venue would refuse a new order now (market closed), or None. An unreadable table never blocks."""
+        cached = self._sessions.get(symbol)
+        if cached is None or cached[0] <= time.monotonic():
+            try:
+                report = await self.transport.gateway.request("symbol_sessions", {"symbol": symbol})
+            except MT5GatewayError:
+                return None
+            cached = self._sessions[symbol] = (time.monotonic() + SESSION_CACHE_SECONDS, report)
+        return order_block_reason(cached[1], self.clock.timestamp_ns(), reduce_only)
+
     async def _submit_order(self, command):
         if self.transport is None:
             raise MT5GatewayError("DISCONNECTED", "MT5 execution is not connected")
@@ -361,6 +376,12 @@ class MT5ExecutionClient(ExecutionClient):
 
         try:
             symbol, side, quantity, tif, position_id = self._market_options(command)
+            closed = await self._market_closed_reason(symbol, order.is_reduce_only)
+            if closed is not None:
+                # Nautilus semantics: the venue refuses while the market is closed; nothing reaches the gateway.
+                self.generate_order_submitted(order)
+                self.generate_order_rejected(order, closed, self.clock.timestamp_ns(), False)
+                return
             outcome = await self.transport.submit(
                 symbol, side, quantity, tif, str(order.client_order_id),
                 position_id=position_id, on_submitted=lambda: self.generate_order_submitted(order),

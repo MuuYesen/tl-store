@@ -20,6 +20,7 @@ READ_OPERATIONS = frozenset({
     "hello", "account", "symbols", "positions", "orders", "deals",
     "history_orders", "bars", "bars_page", "ping", "subscribe", "unsubscribe",
     "subscribe_depth", "unsubscribe_depth", "order_calc_margin", "submission_outcome",
+    "symbol_sessions",
 })
 SYMBOL = re.compile(r"[A-Za-z0-9_+.#-]{1,64}", re.ASCII)
 LOCAL_SERVICES = frozenset({"localhost", "mt5", "mt5-gateway"})
