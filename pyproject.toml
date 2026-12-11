@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "tl-store"
-version = "0.2.1a9"
+version = "0.2.1a10"
 description = "TradeLearn cTrader and MT5 adapters for official NautilusTrader"
 readme = "README.md"
 requires-python = ">=3.13,<3.15"

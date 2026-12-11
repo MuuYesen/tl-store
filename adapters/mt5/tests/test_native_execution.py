@@ -490,6 +490,24 @@ def test_position_items_do_not_declare_the_broker_base_currency_as_quantity_unit
     run_case(tmp_path, scenario, clock_facts=True)
 
 
+def test_position_items_carry_price_current_as_mark_price_and_position_id(tmp_path):
+    async def scenario(config, calls):
+        client, _ = native_client(config)
+        gateway = SimpleNamespace(instruments={"BTCUSD": {"currency_base": "USD", "trade_contract_size": 1, "currency_profit": "USD"}})
+        proof = client._open_position_evidence(
+            gateway, {"login": 1, "server": "s", "currency": "USD"}, 5,
+            [{"identifier": 2164595877, "symbol": "BTCUSD", "type": 0, "volume": 0.01, "price_open": 60000, "price_current": 61234.5}],
+            7,
+        )
+        block = client._positions_v2(gateway, proof)
+        item, = block["positions"]
+        assert item["position_id"] == "2164595877"
+        assert item["mark_price"] == "61234.5"
+        assert item["avg_price"] == "60000"
+        assert item["market_value"] == "600.00"
+    run_case(tmp_path, scenario, clock_facts=True)
+
+
 @pytest.mark.parametrize("positions", [[], None])
 def test_combined_account_and_positions_uses_one_rpc_and_preserves_native_clocks(tmp_path, positions):
     stamped = {}

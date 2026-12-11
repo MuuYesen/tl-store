@@ -190,12 +190,17 @@ class MT5ExecutionClient(ExecutionClient):
             size = number(row["contract_size"])
             quantity = number(row["volume"]) * size
             price = number(row["price_open"])
-            items.append({
+            entry = {
                 "instrument": f"{row['symbol']}.{self.venue}", "side": "BUY" if row["type"] == 0 else "SELL",
                 "qty": format(quantity, "f"), "avg_price": format(price, "f"),
                 "market_value": format(quantity * price, "f"),
                 "valuation": {"method": "open_price", "ccy": row["profit_currency"], "ts": proof["positions_ts_ns"]},
-            })
+            }
+            if row.get("identifier") is not None:
+                entry["position_id"] = str(row["identifier"])
+            if row.get("price_current") is not None:
+                entry["mark_price"] = format(number(row["price_current"]), "f")
+            items.append(entry)
         return {"positions": items, "positions_complete": True,
                 "positions_ts_ns": proof["positions_ts_ns"], "positions_method": "open_price"}
 
@@ -209,12 +214,20 @@ class MT5ExecutionClient(ExecutionClient):
             spec = gateway.instruments.get(symbol)
             if spec is None:
                 return None
-            rows.append({
+            entry = {
                 "identifier": item["identifier"], "symbol": symbol, "type": item["type"],
                 "volume": str(number(item["volume"])), "price_open": str(number(item["price_open"])),
                 "contract_size": str(number(spec["trade_contract_size"])),
                 "profit_currency": spec["currency_profit"],
-            })
+            }
+            if item.get("price_current") is not None:
+                try:
+                    current = number(item["price_current"])
+                except ValueError:
+                    current = None
+                if current is not None and current > 0:
+                    entry["price_current"] = str(current)
+            rows.append(entry)
         return {
             "schema_version": 1, "scope": "full_account", "account_id": account["login"],
             "server": account["server"], "currency": account["currency"], "account_ts_ns": observed_ns,
