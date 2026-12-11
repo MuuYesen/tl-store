@@ -6,6 +6,7 @@ from decimal import Decimal
 from nautilus_trader import model as m
 from nautilus_trader.live.clients import ExecutionClient
 from .evidence import CID, DEAL, ORDER, EvidenceSpill, LocalOrders, evidence_maps
+from .market_status import order_block_reason
 from .provider import integer, load_contracts
 from .reports import (
     EvidencePending,
@@ -860,6 +861,11 @@ class CTraderExecutionClient(ExecutionClient):
             return
         self._local[str(order.client_order_id)] = order
         self.generate_order_submitted(order)
+        closed = order_block_reason(spec.raw_detail, self.clock.timestamp_ns(), reducing)
+        if closed is not None:
+            # Nautilus semantics: the venue refuses while the market is closed; nothing reaches the broker.
+            self.generate_order_rejected(order, closed, self.clock.timestamp_ns(), False)
+            return
         try:
             result = await self.transport.mutate(payload)
         except asyncio.CancelledError:
