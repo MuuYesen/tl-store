@@ -132,11 +132,14 @@ class MT5ReadOnlyExecutionClient(ExecutionClient):
             self._quantity(contract, row["volume"]), _ns(row["time_update_msc"]), received_ns,
             venue_position_id=m.PositionId(row["identifier"]), avg_px_open=Decimal(row["price_open"]),
         )
-        fields = dict(price_current=row["price_current"], unrealized_pnl=row["profit"])
-        for key, value in (("stop_loss", row["sl"]), ("take_profit", row["tp"]), ("contract_size", row["contract_size"])):
-            if value is not None and Decimal(value):
-                fields[key] = value
-        metadata = self._metadata("position", (row["identifier"],), report.ts_last, received_ns, fields)
+        fields = dict(price_current=row["price_current"], unrealized_pnl=row["profit"],
+                      stop_loss=row["sl"], take_profit=row["tp"])
+        if row["contract_size"]:
+            fields["contract_size"] = row["contract_size"]
+        # A report carries the last update, and may not have an opening fill in the bounded history.
+        fields["opened_utc_ns"] = _ns(row["time_msc"]) or None
+        missing = {"opened_utc_ns": "not provided by the source"} if not fields["opened_utc_ns"] else {}
+        metadata = self._metadata("position", (row["identifier"],), report.ts_last, received_ns, fields, missing)
         return report, metadata
 
     def _order(self, row, contract, received_ns):
@@ -170,7 +173,8 @@ class MT5ReadOnlyExecutionClient(ExecutionClient):
             _ns(row["time_msc"]), received_ns,
             venue_position_id=m.PositionId(row["position_id"]) if row["position_id"] else None,
         )
-        fields = dict(fee=row["fee"], commission=row["commission"], swap=row["swap"], entry=_ENTRIES[row["entry"]])
+        fields = dict(fee=row["fee"], commission=row["commission"], swap=row["swap"], entry=_ENTRIES[row["entry"]],
+                      realized_pnl=row["profit"])
         if row["contract_size"] is not None:
             fields["contract_size"] = row["contract_size"]
         return report, self._metadata("fill", (row["ticket"],), report.ts_event, received_ns, fields)
