@@ -10,6 +10,7 @@ from nautilus_trader import model as m
 from nautilus_trader.core import UUID4
 from nautilus_trader.live.clients import ExecutionClient, ExecutionClientFactory
 
+from ._read_only_execution import MT5ReadOnlyExecutionClient, MT5ReadOnlyExecutionConfig
 from .broker_clock import MT5BrokerClock
 from .execution import DuplicateMT5Intent, MT5ExecutionConfig, MT5PreSendError, MT5MarketExecution
 from .gateway import MT5GatewayError
@@ -472,14 +473,23 @@ class MT5ExecutionClientFactory(ExecutionClientFactory):
     _tradelearn_order_groups = False
 
     def __init__(self, options, *, qualification_only=False, on_stream_loss=None):
-        if not isinstance(options, MT5ExecutionConfig):
-            raise TypeError("MT5ExecutionConfig required")
+        if not isinstance(options, (MT5ExecutionConfig, MT5ReadOnlyExecutionConfig)):
+            raise TypeError("MT5 execution client configuration required")
         self.options = options
         self.qualification_only = qualification_only
         self.on_stream_loss = on_stream_loss
         self.on_submit_response = None
 
     def create(self, *, name, config, cache, clock, trader_id):
+        if isinstance(self.options, MT5ReadOnlyExecutionConfig):
+            if self.qualification_only:
+                raise ValueError("A read-only observation client cannot be a strategy qualification client")
+            return MT5ReadOnlyExecutionClient(
+                name=name, config=config, cache=cache, clock=clock, trader_id=trader_id,
+                venue=m.Venue("MT5"), account_id=m.AccountId(f"MT5-{self.options.profile.login}"),
+                account_type=m.AccountType.MARGIN, oms_type=m.OmsType.HEDGING,
+                base_currency=m.Currency.from_str(self.options.currency), options=self.options,
+            )
         return MT5ExecutionClient(
             name=name, config=config, cache=cache, clock=clock, trader_id=trader_id,
             venue=m.Venue("MT5"), account_id=m.AccountId(f"MT5-{self.options.profile.login}"),

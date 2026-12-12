@@ -1,0 +1,78 @@
+"""Inert assembly of installed Nautilus data and read-only execution factories."""
+
+from dataclasses import dataclass
+from pathlib import Path
+
+from nautilus_trader.live import DataClientConfig, ExecutionClientConfig
+from nautilus_trader.model import AssetClass, BarType
+
+
+_INTERVALS = {
+    "1m": "1-MINUTE", "5m": "5-MINUTE", "15m": "15-MINUTE", "30m": "30-MINUTE",
+    "1h": "1-HOUR", "4h": "4-HOUR", "1d": "1-DAY",
+}
+
+
+@dataclass(frozen=True)
+class ObservationAdapter:
+    venue: str
+    success_account_id: str
+    data_factory: object
+    execution_factory: object
+    bar_price: str
+    volume_unit: str
+
+    def market_config(self):
+        return DataClientConfig()
+
+    def account_config(self):
+        return ExecutionClientConfig()
+
+    def history_types(self, symbols):
+        return {
+            (label, interval): BarType.from_str(f"{instrument}-{spec}-{self.bar_price}-EXTERNAL")
+            for instrument, label in symbols.items() for interval, spec in _INTERVALS.items()
+        }
+
+
+def _mt5(*, endpoint, login, server, demo, currency, symbols, token, history_mode_path=None, asset_class="CRYPTOCURRENCY"):
+    from .mt5.gateway import GatewayProfile
+    from .mt5.market_data import MT5DataClientFactory, MT5DataConfig
+    from .mt5.native_execution import MT5ExecutionClientFactory, MT5ReadOnlyExecutionConfig
+
+    profile = GatewayProfile(endpoint, login, server, demo, tuple(symbols))
+    product = getattr(AssetClass, asset_class)
+    path = None if history_mode_path is None else Path(history_mode_path)
+    market = MT5DataClientFactory(
+        MT5DataConfig(profile, token), product, collector_mode=True, expected_currency=currency,
+    )
+    execution = MT5ExecutionClientFactory(MT5ReadOnlyExecutionConfig(profile, token, currency, product, path))
+    return ObservationAdapter("MT5", f"MT5-{login}", market, execution, "BID", "lots")
+
+
+def _ctrader(*, expected_login, native_account_id, live, symbols, limits, client_id, client_secret, grant_id,
+             state_path, token_role):
+    from .ctrader import CTraderAccountSession, CTraderConfig, CTraderCredentials
+    from .ctrader import CTraderDataClientFactory, CTraderExecutionClientFactory
+
+    credentials = CTraderCredentials(client_id, client_secret, state_path=state_path, grant_id=grant_id, role=token_role)
+    config = CTraderConfig(
+        expected_login=expected_login, expected_native_account_id=native_account_id, live=live,
+        symbols=tuple(symbols), resolve_asset_classes=True, credentials=credentials, read_only=True, **limits,
+    )
+    session = CTraderAccountSession(config)
+    return ObservationAdapter(
+        "CTRADER", f"CTRADER-{expected_login}", CTraderDataClientFactory(config, session),
+        CTraderExecutionClientFactory(config, session), "MID", "units",
+    )
+
+
+_BUILDERS = {"mt5": _mt5, "ctrader": _ctrader}
+
+
+def build_observation_adapter(adapter, options):
+    try:
+        build = _BUILDERS[adapter]
+    except KeyError:
+        raise ValueError("No installed read-only observation configuration for this adapter") from None
+    return build(**options)
