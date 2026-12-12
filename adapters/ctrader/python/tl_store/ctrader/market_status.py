@@ -7,7 +7,8 @@ Broker facts used (all from ``symbol_details``):
 * ``schedule``: weekly open intervals, ``startSecond``/``endSecond`` counted from Sunday 00:00 in ``scheduleTimeZone``
   (wall-clock seconds, so a DST week is one second-count shorter/longer in UTC, never shifted by the zone offset change).
 * ``holiday``: closures of one calendar day (``holidayDate`` days since 1970-01-01, optionally yearly recurring) from
-  ``startSecond`` to ``endSecond`` of that day in the holiday's own (else the schedule's) zone. Both zero means all day.
+  ``startSecond`` to ``endSecond`` of that day in the holiday's own (else the schedule's) zone. Both zero means all day;
+  an end of 86399 (the broker's "until end of day") is read as midnight.
 * ``tradingMode``: ENABLED / DISABLED_WITHOUT_PENDINGS_EXECUTION / DISABLED_WITH_PENDINGS_EXECUTION / CLOSE_ONLY_MODE.
 
 Mapping (``MarketStatusAction`` names, same fields as Nautilus ``InstrumentStatus``):
@@ -93,6 +94,8 @@ class Schedule:
             holiday_zone = ZoneInfo(row.get("scheduleTimeZone") or detail.get("scheduleTimeZone") or "UTC")
             start, end = _int(row.get("startSecond", 0), "startSecond"), _int(row.get("endSecond", 0), "endSecond")
             if start == 0 and end == 0:
+                end = 86400
+            if end == 86399:  # the broker writes "until end of day" as 23:59:59
                 end = 86400
             if not 0 <= start < end <= 86400:
                 raise ValueError("Invalid holiday interval")

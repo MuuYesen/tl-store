@@ -38,7 +38,9 @@ TL行情编译使用准确的券商品种名和元数据确认标的及资产类
 | 日程内，`CLOSE_ONLY_MODE` | `PAUSE` | false | true |
 | 无日程或不可读 | `NONE` | 未设 | 未设 |
 
-`ts_event` 为状态真实开始的日程边界（如周五收盘时刻），日程窗口之外取评估时刻，因此重连重推同一状态不会改变其事件时间。`reason` 记录原因（含假日名称），`trading_event` 为稳定短码。通用日志字段 `StatusSnapshot.fields()`／`InstrumentStatusFeed.fields(instrument_id)` 给出与 Nautilus 同名字段，仅在日程可知下一次开市时附加 `next_open_ns`。`tradingMode` 的 1／2／3 沿用既有原生下单闸门（只有 `CLOSE_ONLY_MODE` 允许平仓）；官方协议注释对 `DISABLED_WITHOUT_PENDINGS_EXECUTION` 与 `CLOSE_ONLY_MODE` 的说明互相矛盾，以原生闸门为准，Demo 实测前不改。
+`ts_event` 为状态真实开始的日程边界（如周五收盘时刻），日程窗口之外取评估时刻，因此重连重推同一状态不会改变其事件时间。`reason` 记录原因（含假日名称），`trading_event` 为稳定短码。通用日志字段 `StatusSnapshot.fields()`／`InstrumentStatusFeed.fields(instrument_id)` 给出与 Nautilus 同名字段，仅在日程可知下一次开市时附加 `next_open_ns`。`tradingMode` 的 1／2／3 沿用既有原生下单闸门（只有 `CLOSE_ONLY_MODE` 允许平仓）；官方协议注释对 `DISABLED_WITHOUT_PENDINGS_EXECUTION` 与 `CLOSE_ONLY_MODE` 的说明互相矛盾，以原生闸门为准；Demo 当前三个品种均为 `ENABLED`，未能实测其他取值，故不改。
+
+2026-12-12 Demo 10126161 只读实测（EURUSD／XAUUSD／BTCUSD）：时区为 IANA 名（`America/New_York`），周起点为周日 00:00（外汇周日 17:01 开），日内有约 2 分钟休整，假日带自有时区（`Europe/Bucharest`），整日假日起止秒均 0，提前收盘以 `endSecond=86399` 表示至日终，`tradingMode` 为整数 0。推导出的开休市与实际行情一致：休市期间 EURUSD／XAUUSD 订阅只收到 1 条快照，BTCUSD 12 秒内 29 条。
 
 休市或 `HALT` 时执行端在 `OrderSubmitted` 后以 `OrderRejected`（原因以 `MARKET_CLOSED` 开头，不发往券商）回报；`CLOSE_ONLY_MODE` 只拒绝非减仓单。日程缺失或不可读不拦截，由券商裁决。Windows 需 `tzdata`（已作为平台依赖声明）。
 
