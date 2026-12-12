@@ -76,12 +76,19 @@ def _ctrader(*, expected_login, native_account_id, live, symbols, limits, client
     )
 
 
-_BUILDERS = {"mt5": _mt5, "ctrader": _ctrader}
+_BUILDERS = {
+    "mt5": (_mt5, frozenset({"token"})),
+    "ctrader": (_ctrader, frozenset({"client_id", "client_secret"})),
+}
+
+
+def observation_secret_fields(adapter):
+    try:
+        return _BUILDERS[adapter][1]
+    except KeyError:
+        raise ValueError("No installed read-only observation configuration for this adapter") from None
 
 
 def build_observation_adapter(adapter, options):
-    try:
-        build = _BUILDERS[adapter]
-    except KeyError:
-        raise ValueError("No installed read-only observation configuration for this adapter") from None
-    return build(**options)
+    observation_secret_fields(adapter)
+    return _BUILDERS[adapter][0](**options)
