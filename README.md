@@ -116,7 +116,7 @@ python -m pytest -q adapters/ctrader/tests adapters/mt5/tests \
   --ignore=adapters/ctrader/tests/test_store.py
 ```
 
-2026-12-03 在 main（6d0280e）上结果为 225 通过、3 跳过。不想本地编译时，可改为安装 CI 产物 wheel：`python -m pip install --no-deps dist/*.whl` 后运行同一条 pytest。
+通过数随提交变化，以 CI 为准（2026-12-12 main `9a9263f` 上 MT5 适配器 149 通过、1 跳过）。本地 venv 里若已装过旧版 wheel，`test_public_namespace` 对已装元数据的版本比对会失败，重新执行 `maturin develop` 即可。不想本地编译时，可改为安装 CI 产物 wheel：`python -m pip install --no-deps dist/*.whl` 后运行同一条 pytest。
 
 独立测试需先安装已构建的原生扩展：
 
