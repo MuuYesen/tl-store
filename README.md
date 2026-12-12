@@ -106,6 +106,18 @@ python tools/check_release.py --wheel dist/<wheel>.whl
 
 构建器启用优化和编译路径重映射。Linux必须通过 manylinux 2.34 审计，不能靠重命名伪造 ABI 兼容。CI构建八个 wheel，在 macOS ARM64／Linux x86_64运行离线测试，并在其3.13任务中离线重建对应源码；Windows／Linux ARM64只证明构建。
 
+本地一键复现（macOS arm64 已验证，约 1 分钟编译、venv 约 200MB，Rust 构建目录另占约 400MB）：
+
+```sh
+uv venv --python 3.13 .venv && source .venv/bin/activate   # 若设置了 CONDA_PREFIX 须先 unset
+uv pip install "pytest>=9,<10" "websockets>=15,<16" "nautilus_trader==2.0.0rc7" "maturin==1.13.1"
+maturin develop --release --uv        # 构建并以可编辑方式装入原生扩展
+python -m pytest -q adapters/ctrader/tests adapters/mt5/tests \
+  --ignore=adapters/ctrader/tests/test_store.py
+```
+
+通过数随提交变化，以 CI 为准（2026-12-12 main `9a9263f` 上 MT5 适配器 149 通过、1 跳过）。本地 venv 里若已装过旧版 wheel，`test_public_namespace` 对已装元数据的版本比对会失败，重新执行 `maturin develop` 即可。不想本地编译时，可改为安装 CI 产物 wheel：`python -m pip install --no-deps dist/*.whl` 后运行同一条 pytest。
+
 独立测试需先安装已构建的原生扩展：
 
 ```sh
