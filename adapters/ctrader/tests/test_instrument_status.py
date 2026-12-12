@@ -112,6 +112,32 @@ class Schedule(unittest.TestCase):
         self.assertIsNotNone(order_block_reason(dict(FX, tradingMode=1), opened, True))
 
 
+# Shapes captured from a cTrader Demo `symbol_details` reply on 2026-12-12 (JSON ints, IANA zones, Sunday week origin,
+# two-minute daily breaks, holidays in their own zone, "until end of day" written as 86399).
+REAL_XAUUSD = {"holiday": [{"endSecond": 86399, "holidayDate": 20811, "holidayId": 1808, "isRecurring": False, "name": "24.12.2026 Metals, XNGUSD, XTIUSD, Metals Futures - Early Close @ 20:45", "scheduleTimeZone": "Europe/Bucharest", "startSecond": 74640}, {"endSecond": 0, "holidayDate": 20819, "holidayId": 1840, "isRecurring": False, "name": "01.01.2027 Metals, XNGUSD, XTIUSD, Metals Futures - CLOSED", "scheduleTimeZone": "Europe/Bucharest", "startSecond": 0}, {"endSecond": 0, "holidayDate": 20812, "holidayId": 1818, "isRecurring": False, "name": "25.12.2026 Metals, XNGUSD, XTIUSD, Metals Futures - CLOSED", "scheduleTimeZone": "Europe/Bucharest", "startSecond": 0}], "schedule": [{"endSecond": 147540, "startSecond": 64920}, {"endSecond": 233940, "startSecond": 151320}, {"endSecond": 320340, "startSecond": 237720}, {"endSecond": 406740, "startSecond": 324120}, {"endSecond": 493020, "startSecond": 410520}], "scheduleTimeZone": "America/New_York", "tradingMode": 0}
+REAL_BTCUSD = {"schedule": [{"endSecond": 61140, "startSecond": 0}, {"endSecond": 147540, "startSecond": 61500}, {"endSecond": 233940, "startSecond": 147900}, {"endSecond": 320340, "startSecond": 234300}, {"endSecond": 406740, "startSecond": 320700}, {"endSecond": 492900, "startSecond": 407100}, {"endSecond": 579540, "startSecond": 495900}, {"endSecond": 604799, "startSecond": 579900}], "scheduleTimeZone": "America/New_York", "tradingMode": 0}
+
+
+class RealShapes(unittest.TestCase):
+    def test_gold_closes_on_friday_reopens_sunday_and_follows_the_early_close_and_holidays(self):
+        friday = status_at(REAL_XAUUSD, ns(2026, 12, 11, 22, 0))  # 17:00 New York, after the 16:57 close
+        self.assertEqual((friday.action, friday.ts_event, friday.next_open_ns), ("CLOSE", ns(2026, 12, 11, 21, 57), ns(2026, 12, 13, 23, 2)))
+        daily = status_at(REAL_XAUUSD, ns(2026, 12, 15, 21, 59, 30))  # inside the Tue 16:59-18:02 break
+        self.assertEqual((daily.action, daily.next_open_ns), ("CLOSE", ns(2026, 12, 15, 23, 2)))
+        early = status_at(REAL_XAUUSD, ns(2026, 12, 24, 18, 43))  # 13:43 New York = 20:43 Bucharest
+        self.assertEqual(early.action, "TRADING")
+        closed = status_at(REAL_XAUUSD, ns(2026, 12, 24, 18, 44))  # early close 20:44 Bucharest
+        self.assertEqual((closed.action, closed.reason[:7], closed.ts_event), ("CLOSE", "holiday", ns(2026, 12, 24, 18, 44)))
+        self.assertEqual(closed.next_open_ns, ns(2026, 12, 27, 23, 2))
+        new_year = status_at(REAL_XAUUSD, ns(2027, 1, 1, 12))
+        self.assertEqual(new_year.action, "CLOSE")
+
+    def test_crypto_trades_through_the_weekend_with_only_the_daily_break(self):
+        saturday = status_at(REAL_BTCUSD, ns(2026, 12, 12, 13))
+        self.assertEqual((saturday.action, saturday.is_trading), ("TRADING", True))
+        self.assertEqual(saturday.next_change_ns, ns(2026, 12, 12, 21, 59))
+
+
 class Clock:
     def __init__(self, now):
         self.now = now
