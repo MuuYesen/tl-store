@@ -112,6 +112,14 @@ class MT5ExecutionClient(ExecutionClient):
             except ValueError:
                 # An unavailable native cash balance leaves the other account facts usable.
                 pass
+        profit = account.get("profit")
+        if profit is not None:
+            try:
+                profit = number(profit)
+            except ValueError:
+                profit = None
+            if profit is not None:
+                v2["account"]["unrealized_pnl"] = str(profit)
         return balance, {"mt5_funds": mt5, "observation_v2": v2}
 
     def _emit_funds(self, account, *, source_ns=None):
