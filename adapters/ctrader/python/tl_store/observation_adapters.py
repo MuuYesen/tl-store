@@ -21,6 +21,8 @@ class ObservationAdapter:
     execution_factory: object
     bar_price: str
     volume_unit: str
+    account_identity: str
+    instruments: tuple[str, ...]
 
     def market_config(self):
         return DataClientConfig()
@@ -47,7 +49,11 @@ def _mt5(*, endpoint, login, server, demo, currency, symbols, token, history_mod
         MT5DataConfig(profile, token), product, collector_mode=True, expected_currency=currency,
     )
     execution = MT5ExecutionClientFactory(MT5ReadOnlyExecutionConfig(profile, token, currency, product, path))
-    return ObservationAdapter("MT5", f"MT5-{login}", market, execution, "BID", "lots")
+    environment = "demo" if demo else "live"
+    return ObservationAdapter(
+        "MT5", f"MT5-{login}", market, execution, "BID", "lots",
+        f"MT5:{environment}:{server}:{login}", tuple(f"{symbol}.MT5" for symbol in profile.symbols),
+    )
 
 
 def _ctrader(*, expected_login, native_account_id, live, symbols, limits, client_id, client_secret, grant_id,
@@ -61,9 +67,12 @@ def _ctrader(*, expected_login, native_account_id, live, symbols, limits, client
         symbols=tuple(symbols), resolve_asset_classes=True, credentials=credentials, read_only=True, **limits,
     )
     session = CTraderAccountSession(config)
+    environment = "live" if live else "demo"
     return ObservationAdapter(
         "CTRADER", f"CTRADER-{expected_login}", CTraderDataClientFactory(config, session),
         CTraderExecutionClientFactory(config, session), "MID", "units",
+        f"CTRADER:{environment}:{native_account_id}:{expected_login}",
+        tuple(f"{symbol}.CTRADER" for symbol in config.symbols),
     )
 
 
