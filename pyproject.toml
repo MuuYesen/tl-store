@@ -4,7 +4,11 @@ build-backend = "maturin"
 
 [project]
 name = "tl-store"
+<<<<<<< HEAD
 version = "0.2.1a10"
+=======
+version = "0.2.1a12"
+>>>>>>> d4ccfa2 (fix(mt5): resolve TRADE_RETCODE_TIMEOUT (10012) via broker history)
 description = "TradeLearn cTrader and MT5 adapters for official NautilusTrader"
 readme = "README.md"
 requires-python = ">=3.13,<3.15"
