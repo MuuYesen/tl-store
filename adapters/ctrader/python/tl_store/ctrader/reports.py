@@ -113,6 +113,17 @@ def order_report(
         raise EvidencePending(
             "Executed order quantity lacks complete authoritative deals"
         )
+    return _order_status_report(order, spec, account_id, ts_init, total, client_order_id)
+
+
+def observation_order_report(order, spec, account_id, ts_init):
+    """Read-only status preserves the broker cumulative quantity without admitting an execution."""
+    return _order_status_report(
+        order, spec, account_id, ts_init, Decimal(order["filled_quantity"]), observation=True,
+    )
+
+
+def _order_status_report(order, spec, account_id, ts_init, total, client_order_id=None, *, observation=False):
     status = {
         1: m.OrderStatus.PARTIALLY_FILLED if total else m.OrderStatus.ACCEPTED,
         2: m.OrderStatus.FILLED,
@@ -122,17 +133,20 @@ def order_report(
     }[order["order_status"]]
     if status == m.OrderStatus.FILLED and total != Decimal(order["quantity"]):
         raise ValueError("Filled order quantity incomplete")
+    order_types = {
+        1: m.OrderType.MARKET,
+        2: m.OrderType.LIMIT,
+        3: m.OrderType.STOP_MARKET,
+        6: m.OrderType.STOP_LIMIT,
+    }
+    if observation:
+        order_types.update({4: m.OrderType.STOP_MARKET, 5: m.OrderType.MARKET})
     return m.OrderStatusReport(
         account_id,
         spec.instrument.id,
         m.VenueOrderId(str(order["order_id"])),
         side(order["trade_side"]),
-        {
-            1: m.OrderType.MARKET,
-            2: m.OrderType.LIMIT,
-            3: m.OrderType.STOP_MARKET,
-            6: m.OrderType.STOP_LIMIT,
-        }[order["order_type"]],
+        order_types[order["order_type"]],
         {
             1: m.TimeInForce.GTD,
             2: m.TimeInForce.GTC,

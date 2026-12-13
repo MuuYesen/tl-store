@@ -14,7 +14,7 @@ from nautilus_trader.live import LiveExecutionEngineConfig, LiveNode, LiveNodeCo
 
 from tl_store.mt5.execution import MT5ExecutionConfig
 from tl_store.mt5.gateway import GatewayProfile, MT5GatewayError
-from tl_store.mt5.readonly import MT5ReadOnlyConfig
+from tl_store.mt5.market_data import MT5DataConfig
 from tl_store.mt5.store import MT5StoreConfig, build_adapter
 
 
@@ -23,7 +23,7 @@ def configure(tmp_path, *, symbol="BTCUSD", reconciliation=True,
     stream = GatewayProfile("ws://mt5-gateway:18813", 53092700, "ICMarketsSC-Demo", True, (symbol,))
     trading = replace(stream, endpoint="ws://mt5-gateway:18812")
     return dict(
-        market_data=MT5ReadOnlyConfig(stream, "unrelated-read-only-bearer"),
+        market_data=MT5DataConfig(stream, "unrelated-read-only-bearer"),
         execution=MT5ExecutionConfig(trading, "unrelated-execution-bearer", 2, 123,
                                      "USD", tmp_path/"state"/"mt5-broker.sqlite"),
         node_config=LiveNodeConfig(
@@ -202,35 +202,6 @@ def test_explicit_demo_qualification_only_opens_bound_readonly_channel(tmp_path,
     }[mismatch]
     assert requests == expected_ops
     assert not (tmp_path / "state").exists()
-
-
-def test_private_demo_read_config_has_no_inline_or_wider_network_credentials(tmp_path):
-    from tl_store.mt5.readonly import load_demo_read_plan
-
-    token = tmp_path.resolve() / "read-only.secret"
-    token.write_text("test-readonly-token-abcdefgh\n")
-    token.chmod(0o600)
-    path = tmp_path.resolve() / "plan.json"
-    plan = dict(schema_version=1, purpose="mt5-demo-read-only-qualification", endpoint="ws://mt5-gateway:18813",
-                account=dict(login=53092700, server="ICMarketsSC-Demo", demo=True, currency="USD"),
-                symbol="BTCUSD", token_file=str(token), quote_count=4, timeout_seconds=12)
-
-    def load(value):
-        path.write_text(json.dumps(value))
-        path.chmod(0o600)
-        return load_demo_read_plan(path)
-
-    checked = load(plan)
-    checked.require_account(login=53092700, server="ICMarketsSC-Demo", currency="USD", symbol="BTCUSD")
-    with pytest.raises(ValueError, match="approved application"):
-        checked.require_account(login=53092701, server="ICMarketsSC-Demo", currency="USD", symbol="BTCUSD")
-    with pytest.raises(ValueError, match="private gateway"):
-        load({**plan, "endpoint": "wss://public.example.test/"})
-    with pytest.raises(ValueError, match="Exact MT5"):
-        load({**plan, "secret": "inline"})
-    token.chmod(0o644)
-    with pytest.raises(ValueError, match="bounded private"):
-        load(plan)
 
 
 @pytest.mark.parametrize("read, execution", [(False, True), (True, 1), (True, "false")])

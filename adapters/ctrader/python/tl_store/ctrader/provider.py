@@ -96,15 +96,17 @@ def instrument_from_wire(light, detail, assets, asset_class, ts):
     return Contract(sid, name, inst, minimum, maximum, step, light, detail, assets)
 
 
-async def load_contracts(transport, options, ts):
-    if not options.symbols:
+async def load_contracts(transport, options, ts, *, symbol_ids=None):
+    if symbol_ids is None and not options.symbols:
         raise ValueError('At least one configured cTrader symbol required')
     lights = (await transport.request("symbols", {"includeArchivedSymbols": False}))[
         "symbol"
     ]
     chosen = []
-    for name in options.symbols:
-        rows = [r for r in lights if r["symbolName"] == name]
+    for key in options.symbols if symbol_ids is None else sorted(symbol_ids):
+        rows = [r for r in lights if r["symbolName"] == key] if symbol_ids is None else [
+            r for r in lights if integer(r["symbolId"]) == key
+        ]
         if len(rows) != 1:
             raise ValueError("Missing or ambiguous configured symbol")
         chosen.append(rows[0])
@@ -115,7 +117,8 @@ async def load_contracts(transport, options, ts):
     )["symbol"]
     assets = (await transport.request("assets", {}))["asset"]
     categories, classes = [], []
-    if options.resolve_asset_classes:
+    resolve = options.resolve_asset_classes or symbol_ids is not None
+    if resolve:
         categories = (await transport.request('symbol_categories', {}))['symbolCategory']
         classes = (await transport.request('asset_classes', {}))['assetClass']
     result = {}
@@ -126,7 +129,7 @@ async def load_contracts(transport, options, ts):
         if len(rows) != 1:
             raise ValueError("Missing or ambiguous full symbol")
         asset = (asset_class_from_metadata(light, categories, classes)
-                 if options.resolve_asset_classes else options.asset_classes[i])
+                 if resolve else options.asset_classes[i])
         spec = instrument_from_wire(light, rows[0], assets, asset, ts)
         result[spec.symbol_id] = spec
     return result

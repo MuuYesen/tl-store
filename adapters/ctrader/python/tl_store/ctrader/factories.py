@@ -5,6 +5,7 @@ from nautilus_trader.model import AccountId, AccountType, OmsType, Venue
 from .session import CTraderAccountSession
 from .data import CTraderDataClient
 from .execution import CTraderExecutionClient
+from .readonly import CTraderReadOnlyExecutionClient
 
 
 class CTraderDataClientFactory(DataClientFactory):
@@ -37,7 +38,8 @@ class CTraderExecutionClientFactory(ExecutionClientFactory):
         )
 
     def create(self, *, name, config, cache, clock, trader_id):
-        return CTraderExecutionClient(
+        client_cls = CTraderReadOnlyExecutionClient if self.options.read_only else CTraderExecutionClient
+        return client_cls(
             name=name,
             config=config,
             cache=cache,

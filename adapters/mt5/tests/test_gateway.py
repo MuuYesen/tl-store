@@ -128,30 +128,6 @@ def test_active_execution_session_retirement_reports_continuity_loss_once(failur
     server_operations = []
     run_gateway_test(handler, scenario)
 
-def test_collector_history_is_bounded_and_filters_to_the_exact_symbol():
-    from tl_store.mt5 import MT5ReadOnlyCollector, MT5ReadOnlyConfig
-
-    async def handler(ws):
-        await respond(ws, {"connected": True, "account_login": PROFILE.login,
-                           "account_server": PROFILE.server, "protocol_version": 1,
-                           "session": "gateway-1", "read_only": True})
-        await respond(ws, {"login": PROFILE.login, "server": PROFILE.server, "trade_mode": 0})
-        await respond(ws, [{"name": "BTCUSD"}])
-        req = await respond(ws, [{"symbol": "BTCUSD", "ticket": 1}, {"symbol": "XAUUSD", "ticket": 2}])
-        assert req["params"] == {"symbol": "BTCUSD", "start": 1, "end": 20}
-        await ws.wait_closed()
-
-    async def scenario(profile):
-        async with MT5ReadOnlyCollector(MT5ReadOnlyConfig(profile, TOKEN)) as collector:
-            with pytest.raises(ValueError, match="31 days"):
-                await collector.history("deals", "BTCUSD", 1, 32 * 86400)
-            with pytest.raises(ValueError, match="outside"):
-                await collector.history("deals", "XAUUSD", 1, 20)
-            assert await collector.history("deals", "BTCUSD", 1, 20) == [{"symbol": "BTCUSD", "ticket": 1}]
-
-    run_gateway_test(handler, scenario)
-
-
 @pytest.mark.parametrize("readonly, explicit_gap", [(True, True), (False, True), (True, False)])
 def test_active_strategy_stream_loss_notifies_once(readonly, explicit_gap):
     async def handler(ws):

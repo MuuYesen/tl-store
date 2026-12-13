@@ -11,14 +11,13 @@ from nautilus_trader.model import AssetClass, BarType, InstrumentId, OmsType, St
 
 from .execution import MT5ExecutionConfig
 from .gateway import MT5Gateway, private_endpoint
-from .market_data import MT5DataClientFactory
+from .market_data import MT5DataClientFactory, MT5DataConfig
 from .native_execution import MT5ExecutionClientFactory
-from .readonly import MT5ReadOnlyConfig
 
 
 @dataclass(frozen=True)
 class MT5StoreConfig:
-    market_data: MT5ReadOnlyConfig
+    market_data: MT5DataConfig
     execution: MT5ExecutionConfig
     node_config: LiveNodeConfig
     state_dir: Path
@@ -34,7 +33,7 @@ class MT5StoreConfig:
             raise ValueError("MT5 Demo execution requires an explicit boolean")
         if self.allow_demo_execution and not self.allow_demo_read:
             raise ValueError("MT5 Demo execution requires the authenticated market data client")
-        if not isinstance(self.market_data, MT5ReadOnlyConfig) or not isinstance(self.execution, MT5ExecutionConfig):
+        if not isinstance(self.market_data, MT5DataConfig) or not isinstance(self.execution, MT5ExecutionConfig):
             raise TypeError("Separate MT5 market data and execution configurations required")
         market, execution = self.market_data.profile, self.execution.profile
         market_listener = private_endpoint(market)

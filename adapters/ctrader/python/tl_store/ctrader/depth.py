@@ -5,7 +5,7 @@ from decimal import Decimal
 from nautilus_trader.model import (BookType,BookOrder,BookAction,OrderSide,Price,Quantity,
                                   OrderBookDelta,OrderBookDeltas,OrderBookDepth,RecordFlag)
 from .provider import integer
-from .errors import _cleanup_after_failure
+from .errors import CTraderRequestRejected, _cleanup_after_failure
 
 BOOK_EVENT_CONTRACT = dict(book_type='L2_MBP',complete=False,source_timestamp_available=False,
                            source_sequence_available=False,order_counts_available=False,
@@ -72,9 +72,15 @@ class DepthProjection:
         self.books[sid]=book;self.modes[sid]={mode:depth};self.pending.add(sid)
         try:
             await self.owner.transport.request('subscribe_depth',{'symbolId':[sid]})
-        except BaseException:
+        except BaseException as error:
             book.invalidate();self.books.pop(sid,None);self.modes.pop(sid,None)
             self.observed.discard(sid);self.received.pop(sid,None)
+            if isinstance(error, CTraderRequestRejected) and getattr(
+                getattr(self.owner, "options", None), "read_only", False
+            ):
+                self._observation(spec, self.owner.clock.timestamp_ns(), "unavailable",
+                                  "Source rejected depth subscription")
+                return
             raise
         finally:self.pending.discard(sid)
         if sid in self.observed:self.publish(sid)
@@ -129,11 +135,27 @@ class DepthProjection:
             result.append(BookOrder(side,px,size,0))
         return result
 
+    def _observation(self, spec, received, status, reason=None):
+        if not getattr(getattr(self.owner, "options", None), "read_only", False):
+            return False
+        fields = dict(status=status, complete=False, source_utc_ns=None,
+                      source_session=self.owner._observation_session)
+        if reason is not None:
+            fields["reason"] = reason
+        self.owner._observation("depth", spec.instrument.id, 0, received, fields,
+                                {"source_utc_ns": "Source depth has no event timestamp"})
+        return True
+
     def publish(self,sid,only=None):
         spec=self.owner.contracts[sid]
         view=json.loads(self.books[sid].levels())
         received=self.received[sid]
         mbp,last=RecordFlag.F_MBP.value,RecordFlag.F_LAST.value
+        if only in (None, "depth") and "depth" in self.modes[sid]:
+            if view["bids"] and view["asks"]:
+                self._observation(spec, received, "ok")
+            else:
+                self._observation(spec, received, "empty", "No resting depth on one or both sides")
         for mode,depth in self.modes[sid].items():
             if only is not None and only!=mode:continue
             bids=self._levels(spec,view['bids'],OrderSide.BUY,depth)

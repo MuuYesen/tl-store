@@ -6,8 +6,7 @@ _EXPORTS = {
     "GatewayProfile": ".gateway",
     "MT5Gateway": ".gateway",
     "MT5GatewayError": ".gateway",
-    "MT5ReadOnlyCollector": ".readonly",
-    "MT5ReadOnlyConfig": ".readonly",
+    "MT5DataConfig": ".market_data",
     "MT5StoreConfig": ".store",
 }
 

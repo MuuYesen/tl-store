@@ -84,6 +84,8 @@ class CTraderConfig:
     evidence_hot_terminal: int = 256
     evidence_spill_batch: int = 32
     evidence_spill_max_bytes: int = 64 * 1024 * 1024
+    read_only: bool = False
+    expected_native_account_id: int | None = None
 
     def __post_init__(self):
         if isinstance(self.expected_login, bool) or not isinstance(self.expected_login, int) or self.expected_login <= 0:
@@ -99,8 +101,14 @@ class CTraderConfig:
         if self.credentials is not None and not isinstance(self.credentials, CTraderCredentials):
             raise TypeError('CTraderCredentials required')
         if any(type(value) is not bool for value in (self.live, self.resolve_asset_classes,
-                                                     self.require_flat_on_connect)):
+                                                     self.require_flat_on_connect, self.read_only)):
             raise TypeError('Boolean environment, metadata and admission policies required')
+        if self.expected_native_account_id is not None and (
+            type(self.expected_native_account_id) is not int or self.expected_native_account_id <= 0
+        ):
+            raise ValueError("Positive native account identity required")
+        if self.read_only and (self.require_flat_on_connect or self.evidence_spill_dir is not None):
+            raise ValueError("Read-only observations cannot use execution admission or journal")
         if self.economics is not None and not isinstance(self.economics, VerifiedDealEconomics):
             raise TypeError('VerifiedDealEconomics required')
         if any(type(value) is not int for value in (self.queue_capacity, self.max_history_records,

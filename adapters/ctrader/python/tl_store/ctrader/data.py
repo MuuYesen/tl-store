@@ -2,8 +2,12 @@
 
 import asyncio
 from decimal import Decimal
+
+from nautilus_trader.live import BarsResponse
+from tl_store.observation_metadata import ObservationMetadata
 from nautilus_trader.live.clients import MarketDataClient
-from nautilus_trader.model import Quantity, QuoteTick
+from nautilus_trader.model import Price, Quantity, QuoteTick
+from .bars import trendbar_period, trendbar_response
 from .provider import integer, load_contracts
 from .reports import price
 from .errors import _cleanup_after_failure, _remember_cleanup
@@ -19,6 +23,9 @@ class CTraderDataClient(MarketDataClient):
         self._sides = {}
         self._reader = None
         self._last_source_ts = 0
+        self._observation_epoch = None
+        self._observation_session = None
+        self._last_received_mono = {}
         self.background_errors = []
         from .depth import DepthProjection
         self._depth = DepthProjection(self)
@@ -30,6 +37,10 @@ class CTraderDataClient(MarketDataClient):
         try:
             self.transport = await self.session.acquire(execution=False, market=True)
             self._account_id = self.transport.account_id
+            if getattr(self.options, "read_only", False):
+                state = await self.transport.state()
+                self._observation_epoch = integer(state["epoch"])
+                self._observation_session = state["session_id"]
             self.contracts = await load_contracts(
                 self.transport, self.options, self.clock.timestamp_ns()
             )
@@ -70,6 +81,8 @@ class CTraderDataClient(MarketDataClient):
             self._sides.clear()
             self._subscribed.clear()
             self._last_source_ts = 0
+            self._observation_session = self._observation_epoch = None
+            self._last_received_mono = {}
         if primary is not None:raise primary
 
     def _spec(self, instrument_id):
@@ -135,6 +148,9 @@ class CTraderDataClient(MarketDataClient):
             received = integer(event["received_wall_ns"])
             if integer(payload.get("ctidTraderAccountId", 0)) != self._account_id:
                 raise ValueError("Spot account differs from bound account")
+            if getattr(getattr(self, "options", None), "read_only", False):
+                self._observation_quote(spec, event, received)
+                continue
             if "timestamp" not in payload:
                 continue
             source = integer(payload["timestamp"])
@@ -167,6 +183,84 @@ class CTraderDataClient(MarketDataClient):
                     received,
                 )
             )
+
+    def _observation_quote(self, spec, event, received):
+        if integer(self.transport.epoch) != self._observation_epoch:
+            raise ValueError("cTrader quote connection epoch changed")
+        sid, payload = spec.symbol_id, event["payload"]
+        monotonic = integer(event["received_mono_ns"])
+        if not 0 < received < 2**64 or not 0 < monotonic or monotonic < self._last_received_mono.get(sid, 0):
+            raise ValueError("Invalid native cTrader quote receive clocks")
+        self._last_received_mono[sid] = monotonic
+        source = integer(payload["timestamp"]) * 1_000_000 if "timestamp" in payload else None
+        if source is not None and not 0 < source < 2**64:
+            raise ValueError("Invalid native cTrader quote source clock")
+        sides = self._sides.setdefault(sid, {})
+        updated = False
+        for side in ("bid", "ask"):
+            if side not in payload:
+                continue
+            raw = integer(payload[side])
+            if raw <= 0:
+                raise ValueError("Invalid nonpositive spot price")
+            prior = sides.get(side)
+            if prior is not None and prior[0] is not None and source is not None and source < prior[0]:
+                continue
+            sides[side] = (source, raw)
+            updated = True
+        if not updated or len(sides) != 2:
+            return
+        bid_source, bid = sides["bid"]
+        ask_source, ask = sides["ask"]
+        if bid > ask:
+            return
+        source = min(bid_source, ask_source) if None not in (bid_source, ask_source) else None
+        fields = dict(source_utc_ns=source, source_session=self._observation_session, decision_ready=True)
+        missing = {"source_utc_ns": "Source did not provide a timestamp for both sides"} if source is None else {}
+        instrument_id = spec.instrument.id
+        self._observation("quote", instrument_id, source or 0, received, fields, missing)
+        bid_price, ask_price = (
+            Price.from_str(format(Decimal(value) / 100_000, ".5f")) for value in (bid, ask)
+        )
+        self._handle_data(QuoteTick(instrument_id, bid_price, ask_price, Quantity.from_str("0"),
+                                    Quantity.from_str("0"), source or 0, received))
+
+    def _observation(self, kind, instrument_id, ts_event, ts_init, fields, missing=None):
+        if not getattr(getattr(self, "options", None), "read_only", False):
+            return
+        value = ObservationMetadata(kind, (str(instrument_id),), ts_event, ts_init, fields, missing or {})
+        self._handle_data(value.as_nautilus_data())
+
+    async def _request_bars(self, request):
+        instrument_id = request.bar_type.instrument_id
+        spec = self._spec(instrument_id)
+        limit = request.limit
+        if type(limit) is not int or not 1 <= limit <= 1000:
+            raise ValueError("A cTrader bar request needs a limit between 1 and 1000")
+        now = self.clock.timestamp_ns()
+        end = request.end_ns if request.end_ns is not None else now
+        if not 0 < end // 1_000_000 <= 2_147_483_646_000:
+            raise ValueError("cTrader trendbar clock falls outside supported bounds")
+        epoch = self.transport.epoch
+        try:
+            period, _, _ = trendbar_period(request.bar_type)
+        except NotImplementedError:
+            supplements = [ObservationMetadata(
+                "history", (str(instrument_id), str(request.bar_type)), end, now,
+                {"status": "unsupported", "reason": "This interval is unavailable from the source", "complete": False}, {},
+            )]
+            bars = []
+        else:
+            response = await self.transport.request("trendbars", {
+                "symbolId": spec.symbol_id, "period": period, "toTimestamp": end // 1_000_000, "count": limit,
+            })
+            await self.transport.check_epoch(epoch)
+            now = self.clock.timestamp_ns()
+            bars, supplements = trendbar_response(request, spec, response, end_ns=end, received_ns=now)
+        self._handle_response(BarsResponse(
+            self.client_id, request.bar_type, bars, request.request_id, now, start=request.start,
+            end=request.end, params={"observation_metadata": [value.to_dict() for value in supplements]},
+        ))
 
     async def _subscribe_book_deltas(self, command):
         await self._depth.subscribe(command, 'deltas')
