@@ -12,7 +12,6 @@ from nautilus_trader.model import Bar, BarAggregation, Price, PriceType, Quantit
 from ..observation_metadata import ObservationMetadata
 from .broker_calendar import clock_candidates, offset_at_utc
 from .gateway import MT5GatewayError
-from .quote_recovery import validate_quote
 
 
 _PERIODS = {
@@ -29,7 +28,6 @@ _VOLUME_FIELDS = ("tick_volume", "spread", "real_volume")
 _RATE_FIELDS = {"time", *_PRICE_FIELDS, *_VOLUME_FIELDS}
 _FIRST_MS = 1167609600000  # US DST rules since 2007.
 _MAX_PAGE = 1000
-_ANCHOR_MAX_AGE_NS = 15_000_000_000
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
@@ -42,36 +40,6 @@ def _timestamp_ns(stamp):
         raise BarsError("invalid_request")
     elapsed = stamp - _EPOCH
     return (elapsed.days * 86400 + elapsed.seconds) * 10**9 + elapsed.microseconds * 1000
-
-
-async def _observed_clock(gateway, symbol):
-    """Require two current, advancing, decision-ready quotes from one gateway session."""
-    await gateway.subscribe(symbol)
-    previous = None
-    while True:
-        row = await gateway.next_event()
-        if row.get("event") == "gap":
-            raise BarsError("clock_unverified")
-        if row.get("event") != "quote" or row.get("decision_ready") is not True:
-            continue
-        try:
-            validate_quote(row, symbol)
-        except MT5GatewayError as error:
-            raise BarsError("clock_unverified") from error
-        recv = row["gateway_received_ns"]
-        if not -1_000_000_000 <= time.time_ns() - recv <= _ANCHOR_MAX_AGE_NS:
-            continue
-        offset = offset_at_utc(recv // 10**9)
-        if abs(row["time_msc"] - recv // 1_000_000 - offset * 1000) > 1000:
-            raise BarsError("clock_unverified")
-        if previous is not None:
-            if (row["session"] != previous["session"]
-                    or offset != offset_at_utc(previous["gateway_received_ns"] // 10**9)):
-                raise BarsError("clock_unverified")
-            if any(row[key] <= previous[key] for key in ("time_msc", "sequence", "gateway_received_ns")):
-                continue
-            return row["time_msc"], row["time_msc"] - offset * 1000
-        previous = row
 
 
 def _native_price(raw):
@@ -113,9 +81,9 @@ def _rate(row, width, broker_asof_ms):
     return start[0][0], end[0][0], row["time"], prices, ticks
 
 
-async def _page(gateway, symbol, timeframe, width, start_ms, end_ms, limit, clock):
-    broker_asof_ms, observed_utc_ms = clock
-    query_end = min(end_ms, observed_utc_ms)
+async def _page(gateway, symbol, timeframe, width, start_ms, end_ms, limit, now_ms):
+    query_end = min(end_ms, now_ms)
+    broker_asof_ms = now_ms + offset_at_utc(now_ms // 1000) * 1000
     if start_ms > query_end:
         return [], False
     broker_end = query_end // 1000 + offset_at_utc(query_end // 1000)
@@ -132,7 +100,7 @@ async def _page(gateway, symbol, timeframe, width, start_ms, end_ms, limit, cloc
         may_have_more = len(rows) == page_size
         for row in rows:
             bar = _rate(row, width, broker_asof_ms)
-            if bar is not None and start_ms <= bar[0] * 1000 <= query_end:
+            if bar is not None and start_ms <= bar[0] * 1000 <= query_end and bar[1] * 1000 <= now_ms:
                 bars.append(bar)
         if rows and times[0] < start_ms // 1000 + offset_at_utc(start_ms // 1000):
             may_have_more = False
@@ -142,7 +110,7 @@ async def _page(gateway, symbol, timeframe, width, start_ms, end_ms, limit, cloc
     bars.sort(key=lambda row: row[0])
     more = len(bars) > limit or may_have_more
     if more and not bars:
-        raise BarsError("clock_unverified")
+        raise BarsError("native_invalid")
     return bars[-limit:], more
 
 
@@ -184,19 +152,16 @@ async def native_bars(request, open_gateway, *, server):
                     or not _FIRST_MS <= start_ms <= end_ms <= current_ms + 30_000):
                 raise BarsError("invalid_request")
             async with asyncio.timeout(7), open_gateway() as gateway:
-                try:
-                    async with asyncio.timeout(3):
-                        clock = await _observed_clock(gateway, symbol)
-                except TimeoutError as error:
-                    raise BarsError("clock_unverified") from error
-                page, has_more = await _page(gateway, symbol, *period, start_ms, end_ms, limit, clock)
+                # The gateway verifies the exact account and server. Its history is
+                # available during quote outages and outside the trading session.
+                page, has_more = await _page(gateway, symbol, *period, start_ms, end_ms, limit, current_ms)
             observed_ns = time.time_ns()
             for opening, closing, wall, prices, ticks in page:
                 bar = Bar(bar_type, *prices, ticks, closing * 10**9, observed_ns)
                 bars.append(bar)
                 metadata.append(ObservationMetadata(
                     "bar", reference, bar.ts_event, bar.ts_init,
-                    dict(open_utc_ns=opening * 10**9, closed=closing * 1000 <= clock[1],
+                    dict(open_utc_ns=opening * 10**9, closed=True,
                          trading_day=datetime.fromtimestamp(wall, timezone.utc).date().isoformat(),
                          volume_kind="ticks"), {},
                 ))

@@ -115,3 +115,11 @@ a8按官方 `ProtoOADepthQuote.size` 的 uint64 契约接受零数量。原生�
 默认 cTrader broker 资金视图接入既有原生 AccountState 的合格 `ctrader_funds`，不要求策略注入 account_provider。`getcash()` 使用原始 free_margin（可用资金，非钱包余额），`getvalue()` 使用原始 equity，避免再叠加浮盈亏；身份、币种、epoch、来源窗口和陈旧度均校验。显式自定义 provider 仍保留；没有 NAV/份额事实时不虚构 fundvalue/fundshares。此为已发布代码与合成原生账户验收，尚未证明新版本自然账户运行。
 
 正式a8源码为 `3ab943d905c5ee3d86f9ca7f30420807e0abf334`；[精确main CI](https://github.com/MuuYesen/tl-store/actions/runs/43484575520)、[OIDC发行](https://github.com/MuuYesen/tl-store/actions/runs/43485928250)与[公开PyPI](https://pypi.org/project/tl-store/0.2.1a8/)分层可查。Windows/ARM仍仅构建；本次Mac CP313改用官方标准macOS26 ARM镜像，最低目标版本仍为macOS11.0。485个必要组件源文件、233个锁定crate源码及许可随wheel提供，不单独发布sdist。
+
+### MT5 native history
+
+For the registered ICMarketsSC-Demo source, Nautilus historical requests use the
+gateway's read-only native rates and the broker calendar (17:00 New York close).
+The authenticated history connection works without an EA quote subscription.
+Pages contain completed bars, preserve broker trading-day labels and omit
+ambiguous DST boundaries. Live quote clock calibration is independent.

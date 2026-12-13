@@ -193,7 +193,7 @@ def test_bars_reports_unsupported_price_basis_through_bars_response(clients):
     asyncio.run(run())
 
 
-def test_bar_page_uses_live_clock_and_returns_native_volume_and_cursor(clients, monkeypatch):
+def test_bar_page_reads_closed_bars_without_quote_subscription_and_returns_native_volume_and_cursor(clients, monkeypatch):
     from tl_store.mt5 import bar_history
 
     create, gateways, _, responses, instruments = clients
@@ -203,25 +203,15 @@ def test_bar_page_uses_live_clock_and_returns_native_volume_and_cursor(clients, 
     wall_open = latest_open + 10_800
     monkeypatch.setattr(bar_history.time, "time_ns", lambda: now_ns)
 
-    original_subscribe = Gateway.subscribe
-
-    async def subscribe(self, symbol):
-        await original_subscribe(self, symbol)
-        for seq in (11, 12):
-            received_ns = now_ns - (13 - seq) * 10**6
-            self.events.put_nowait(dict(quote(seq), gateway_received_ns=received_ns,
-                                       time_msc=received_ns // 10**6 + 10_800_000))
-
     async def request(self, op, params):
         assert op == "bars_page"
         self.commands.append((op, params))
         return [
             dict(time=wall_open - ago * 60, open="102.22", high="102.25",
                  low="102.10", close="102.11", tick_volume=41 + ago, real_volume=0, spread=2)
-            for ago in (2, 1, 0)
+            for ago in (3, 2, 1, 0)
         ]
 
-    monkeypatch.setattr(Gateway, "subscribe", subscribe)
     monkeypatch.setattr(Gateway, "request", request)
 
     async def run():
@@ -236,18 +226,17 @@ def test_bar_page_uses_live_clock_and_returns_native_volume_and_cursor(clients, 
             response, = responses
             assert response.end == now_ns + 10 * NS
             assert response.correlation_id == request.request_id
-            assert [bar.ts_event for bar in response.data] == [latest_open * NS, (latest_open + 60) * NS]
-            assert [str(bar.volume) for bar in response.data] == ["42", "41"]
+            assert [bar.ts_event for bar in response.data] == [(latest_open - 60) * NS, latest_open * NS]
+            assert [str(bar.volume) for bar in response.data] == ["43", "42"]
             assert [str(bar.close) for bar in response.data] == ["102.11", "102.11"]
             older, latest, summary = response.params["observation_metadata"]
             assert older["fields"]["open_utc_ns"] == summary["fields"]["next_before_utc_ns"]
             assert older["fields"]["closed"] is True
-            assert latest["fields"]["closed"] is False
+            assert latest["fields"]["closed"] is True
             assert summary["fields"]["complete"] is False
             assert gateways[0].commands == []
             assert gateways[1].commands == [
-                "subscribe_quotes",
-                ("bars_page", dict(symbol=SYMBOL, timeframe=1, end=now_ns // NS - 1 + 10_800, count=18)),
+                ("bars_page", dict(symbol=SYMBOL, timeframe=1, end=now_ns // NS + 10_800, count=18)),
             ]
             assert gateways[1].closed and not gateways[0].closed
         finally:
