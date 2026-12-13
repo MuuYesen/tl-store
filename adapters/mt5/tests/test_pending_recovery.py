@@ -196,16 +196,46 @@ def test_doubt_keeps_intent_unresolved_with_reason_and_backoff_state(tmp_path, c
     assert ex._load_recovery_state(tmp_path)["failures"] == 1
 
 
-def test_non_zero_order_undetermined_answer_is_not_rewritten():
+def test_non_zero_order_without_undetermined_retcode_is_not_rewritten():
     calls = []
 
     async def request(operation, parameters=None):
         calls.append(operation)
         return []
 
-    ack = dict(ACK_10031, order=42)
+    ack = {"retcode": 10025, "comment": "unknown", "order": 42, "deal": 0, "request": REQUEST}
     resolved = asyncio.run(ex.resolve_undetermined(request, ack, KEY, (SUBMITTED_NS, OFFSET_NS)))
     assert resolved is ack and calls == []
+
+
+def test_10012_timeout_with_order_ticket_verifies_via_broker_history():
+    lines, calls = [], []
+
+    async def request(operation, parameters=None):
+        calls.append((operation, parameters))
+        order = dict(ORDER, ticket=2168015793)
+        deal = dict(DEAL, ticket=1744117387, order=2168015793)
+        return {"history_orders": [order], "deals": [deal]}[operation]
+
+    ack = {
+        "retcode": 10012,
+        "comment": "Request timeout",
+        "order": 2168015793,
+        "deal": 0,
+        "request": REQUEST,
+    }
+    ack = asyncio.run(
+        ex.resolve_undetermined(
+            request,
+            ack,
+            KEY,
+            (SUBMITTED_NS, OFFSET_NS),
+            now_ns=SUBMITTED_NS + 600_000_000_000,
+            log=lines.append,
+        )
+    )
+    assert (ack["retcode"], ack["order"], ack["deal"]) == (10009, 2168015793, 1744117387)
+    assert any("retcode=10012" in line for line in lines)
 
 
 def test_definitive_and_acknowledged_answers_are_never_touched():

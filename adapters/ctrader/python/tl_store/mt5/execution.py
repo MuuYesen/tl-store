@@ -31,6 +31,8 @@ TERMINAL_STATES = {2: "CANCELED", 4: "FILLED", 5: "REJECTED", 6: "EXPIRED"}
 DEFINITIVE_REFUSALS = frozenset({10004, 10006, 10013, 10014, 10015, 10016, 10017,
                                  10018, 10019, 10020, 10021, 10026, 10027, 10030})
 ACKNOWLEDGED = frozenset({10008, 10009, 10010})
+# TRADE_RETCODE_TIMEOUT and broker/terminal outcomes with no decisive retcode: verify via history.
+UNDETERMINED_RETCODES = frozenset({10012, 10031})
 CANCEL_REFUSALS = DEFINITIVE_REFUSALS | {10023, 10029, 10035}
 WORKING_ORDER_STATES = {1, 3}  # PLACED or PARTIAL
 
@@ -171,6 +173,17 @@ def _history_rows(value):
     return value
 
 
+def _should_resolve_undetermined(ack):
+    if not isinstance(ack, dict) or type(ack.get("retcode")) is not int:
+        return False
+    code = ack["retcode"]
+    if code in DEFINITIVE_REFUSALS or code in ACKNOWLEDGED:
+        return False
+    if code in UNDETERMINED_RETCODES:
+        return True
+    return ack.get("order", 0) == 0 and ack.get("deal", 0) == 0
+
+
 async def resolve_undetermined(request, ack, request_key, recovery, *, now_ns=None, log=None):
     """Return ``ack`` or an equivalent verified-by-broker-history ack for an undetermined answer.
 
@@ -179,9 +192,7 @@ async def resolve_undetermined(request, ack, request_key, recovery, *, now_ns=No
     """
     log = log or LOG.info
     now_ns = time.time_ns() if now_ns is None else now_ns
-    if (not isinstance(ack, dict) or type(ack.get("retcode")) is not int
-            or ack["retcode"] in DEFINITIVE_REFUSALS or ack["retcode"] in ACKNOWLEDGED
-            or ack.get("order", 0) != 0 or ack.get("deal", 0) != 0):
+    if not _should_resolve_undetermined(ack):
         return ack
     native = ack.get("request")
     retcode = ack["retcode"]
