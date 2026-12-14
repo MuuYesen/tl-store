@@ -53,6 +53,7 @@ class CTraderReadOnlyExecutionClient(ExecutionClient):
         self.transport = self._reader = self._account = self._current = None
         self.contracts = {}
         self._lock = asyncio.Lock()
+        self._account_cache = None
 
     async def _connect(self):
         try:
@@ -73,6 +74,7 @@ class CTraderReadOnlyExecutionClient(ExecutionClient):
         finally:
             self._reader = self.transport = self._current = None
             self._account = None
+            self._account_cache = None
             self.contracts.clear()
 
     async def _drain(self):
@@ -132,13 +134,59 @@ class CTraderReadOnlyExecutionClient(ExecutionClient):
         for spec in specs.values():
             self._handle_instrument(spec.instrument)
 
+    def _cache_account_supplement(self, supplement, *, balances, observed, init):
+        if supplement.kind != "account" or supplement.reference != (str(self.account_id),):
+            return
+        self._account_cache = {
+            "observed": observed,
+            "init": init,
+            "balances": list(balances),
+            "fields": dict(supplement.fields),
+            "missing": dict(supplement.missing),
+        }
+
+    def _refresh_account_coverage(self, *, start, end, **updates):
+        cache = self._account_cache
+        if cache is None:
+            init = self.clock.timestamp_ns()
+            fields = dict(updates)
+            fields["coverage_from_utc_ns"] = start * _MS
+            fields["coverage_to_utc_ns"] = end * _MS
+            supplement = _metadata("account", (str(self.account_id),), init, init, fields, {})
+            self._publish([supplement], init=init)
+            return
+        fields = dict(cache["fields"])
+        missing = dict(cache["missing"])
+        fields.update(updates)
+        fields["coverage_from_utc_ns"] = start * _MS
+        fields["coverage_to_utc_ns"] = end * _MS
+        if fields.get("order_history_complete") is True:
+            fields.pop("order_history_unavailable", None)
+        if fields.get("deals_complete") is True:
+            fields.pop("deals_unavailable", None)
+        reasons = {key: missing[key] for key, value in fields.items() if value is None and key in missing}
+        supplement = _metadata(
+            "account", (str(self.account_id),), cache["observed"], cache["init"], fields, reasons,
+        )
+        self._cache_account_supplement(
+            supplement, balances=cache["balances"], observed=cache["observed"], init=cache["init"],
+        )
+        self._publish(
+            [supplement], balances=cache["balances"], observed=cache["observed"], init=cache["init"],
+        )
+
     def _publish(self, supplements, *, balances=(), observed=None, init=None):
         if not supplements:
             return
         now = self.clock.timestamp_ns() if init is None else init
+        event_observed = now if observed is None else observed
+        for supplement in supplements:
+            self._cache_account_supplement(
+                supplement, balances=balances, observed=event_observed, init=now,
+            )
         self._handle_event(m.AccountState(
             self.account_id, self.account_type, list(balances), [], True, UUID4(),
-            now if observed is None else observed, now, base_currency=m.Currency.from_str(self._account[3]),
+            event_observed, now, base_currency=m.Currency.from_str(self._account[3]),
             info={"observation_metadata": [value.to_dict() for value in supplements]},
         ))
 
@@ -315,10 +363,14 @@ class CTraderReadOnlyExecutionClient(ExecutionClient):
         if command.open_only:
             return await self._inventory(command, 1)
         async with self._lock:
-            _, _, items = await self._history(command, "orders", "order", "order_id", "update_timestamp_ms")
+            start, end, items = await self._history(command, "orders", "order", "order_id", "update_timestamp_ms")
             init = self.clock.timestamp_ns()
-            return [observation_order_report(row, self.contracts[row["symbol_id"]], self.account_id, init)
-                    for row, _ in items]
+            reports = [
+                observation_order_report(row, self.contracts[row["symbol_id"]], self.account_id, init)
+                for row, _ in items
+            ]
+            self._refresh_account_coverage(start=start, end=end, order_history_complete=True)
+            return reports
 
     async def _generate_fill_reports(self, command):
         async with self._lock:
@@ -337,8 +389,10 @@ class CTraderReadOnlyExecutionClient(ExecutionClient):
                 except EvidencePending:
                     omitted = True
             if omitted:
-                fields = dict(deals_complete=False, coverage_from_utc_ns=start * _MS, coverage_to_utc_ns=end * _MS,
-                              deals_unavailable="Nautilus FillReport requires verified source commission")
-                supplement = _metadata("account", (str(self.account_id),), init, init, fields, {})
-                self._publish([supplement], init=init)
+                self._refresh_account_coverage(
+                    start=start, end=end, deals_complete=False,
+                    deals_unavailable="Nautilus FillReport requires verified source commission",
+                )
+            else:
+                self._refresh_account_coverage(start=start, end=end, deals_complete=True)
             return reports

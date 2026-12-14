@@ -267,3 +267,38 @@ def test_unknown_c_trader_fee_omits_only_the_unrepresentable_fill():
         assert "verified source commission" in metadata["fields"]["deals_unavailable"]
 
     asyncio.run(exercise())
+
+
+def test_history_supplements_preserve_the_snapshot_and_confirm_read_coverage():
+    from tl_store.observation_metadata import ObservationMetadata
+
+    async def exercise():
+        now = 1_767_000_000_000_000_000
+        options = CTraderConfig(42, ("EURUSD",), ("FX",), read_only=True)
+        client = CTraderExecutionClientFactory(options).create(
+            name="CTRADER", config=live.ExecutionClientConfig(), cache=None,
+            clock=SimpleNamespace(timestamp_ns=lambda: now), trader_id=m.TraderId("COLLECTOR-001"),
+        )
+        client._account = (81, 42, 2, "USD")
+        events = []
+        client._handle_event = events.append
+        client._publish([ObservationMetadata(
+            "account", ("CTRADER-42",), now - 1, now,
+            {"positions_complete": True, "order_history_complete": False, "deals_complete": False}, {},
+        )], observed=now - 1, init=now)
+
+        async def history(*args):
+            return 1000, 1100, []
+
+        client._history = history
+        assert await client._generate_order_status_reports(SimpleNamespace(open_only=False)) == []
+        assert await client._generate_fill_reports(SimpleNamespace(venue_order_id=None)) == []
+        original, resolved = events[0], events[-1]
+        assert resolved is not original and (resolved.ts_event, resolved.ts_init) == (now - 1, now)
+        metadata, = resolved.info["observation_metadata"]
+        assert metadata["fields"] == {
+            "positions_complete": True, "order_history_complete": True, "deals_complete": True,
+            "coverage_from_utc_ns": 1_000_000_000, "coverage_to_utc_ns": 1_100_000_000,
+        }
+
+    asyncio.run(exercise())
