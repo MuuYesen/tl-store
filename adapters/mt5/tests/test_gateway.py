@@ -68,6 +68,44 @@ def test_rejects_live_account_for_demo_profile():
     run_gateway_test(handler, scenario)
 
 
+@pytest.mark.parametrize("currency", ["USD", "EUR"])
+def test_readonly_lease_validates_currency_and_closes_the_session(currency):
+    async def handler(ws):
+        await respond(ws, {"connected": True, "account_login": PROFILE.login,
+                           "account_server": PROFILE.server, "protocol_version": 1,
+                           "session": "gateway-1", "read_only": True})
+        account = {"login": PROFILE.login, "server": PROFILE.server, "trade_mode": 0,
+                   "currency": currency}
+        await respond(ws, account)
+        await respond(ws, [{"name": "BTCUSD", "digits": 2}])
+        if currency == "USD":
+            assert (await respond(ws, account))["op"] == "account"
+        await ws.wait_closed()
+        closed.set()
+
+    async def scenario(profile):
+        from tl_store.mt5.market_data import MT5DataConfig
+        from tl_store.mt5.readonly import MT5ReadOnlyMarketLease
+
+        lease = MT5ReadOnlyMarketLease(MT5DataConfig(profile, TOKEN), expected_currency="USD")
+        if currency == "USD":
+            async with lease as broker:
+                assert (await broker.account())["currency"] == "USD"
+                assert broker.instrument("BTCUSD")["digits"] == 2
+                with pytest.raises(ValueError, match="outside"):
+                    broker.instrument("XAUUSD")
+                with pytest.raises(ValueError, match="read-only"):
+                    await broker.gateway.request("send")
+        else:
+            with pytest.raises(MT5GatewayError, match="ACCOUNT_MISMATCH"):
+                async with lease:
+                    pytest.fail("unexpected currency became active")
+        await asyncio.wait_for(closed.wait(), timeout=2)
+
+    closed = asyncio.Event()
+    run_gateway_test(handler, scenario)
+
+
 def test_plain_websockets_require_private_transport():
     with pytest.raises(ValueError, match="private"):
         GatewayProfile("ws://public.example.org:18812", 7, "Broker-Demo", True, ("BTCUSD",))

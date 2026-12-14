@@ -62,6 +62,9 @@ from tl_store import ctrader
 ## MT5 Demo 候选
 
 Nautilus 标准行情与执行工厂可装配只读观测。MT5 的 `MT5ExecutionClientFactory` 使用 `MT5ReadOnlyExecutionConfig`，核验网关和账户身份，通过受限只读会话提供标准报告。MT5 历史模式继续使用受保护的 `history-mode` 文件。cTrader 的工厂从 `CTraderConfig.read_only` 选择只读会话。只读执行客户拒绝提交、修改和撤销订单。公用 `tl_store.observation_metadata.ObservationMetadata` 用于标注标准数据或报告无法表达的来源事实。
+
+直接读取 MT5 原生账户、报价和有界历史的宿主使用 `tl_store.mt5.readonly.MT5ReadOnlyMarketLease`。传入 `MT5DataConfig` 和登记币种。Store 验证网关角色、账户身份、币种和品种，退出时关闭会话。Demo 资格文件使用同模块的 `load_demo_read_plan`。
+
 `tl_store.mt5.execution.MT5MarketExecution` 提供单账户的市价 IOC/FOK 执行内核，首次连接须通过 Demo 身份、账户币种、对冲模式、EA 和空仓挂单检查。
 
 执行订阅的原生 `ORDER_STATE_PLACED` 与本次请求回执中的券商票据、品种、客户端订单 ID 和策略 magic 一致时，才向策略发布独立 `OrderAccepted`。`STARTED` 只表示券商接受前的检查，终态和成交查询不能反推确认回调。针对同一票据的订单和成交读取同时发出，后续原生事务可唤醒重查。真实回报仍需订单终态及逐 deal 对账；原有持久意图锁覆盖整个过程。
