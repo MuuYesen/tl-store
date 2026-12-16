@@ -45,6 +45,32 @@ _COMMENT_LIMIT = 200
 ABSENCE_GRACE_NS = 300_000_000_000
 WINDOW_PAD_S = 60
 MAX_WINDOW_S = 31 * 86400
+# Settled ledger rows only matter while the broker can still report the order (startup look-back is hours).
+# They are dropped after the raw-log retention so the ledger is a sliding window, not an ever-growing file.
+LEDGER_RETENTION_NS = 30 * 86_400 * 1_000_000_000
+LEDGER_LEGACY_GRACE_NS = 7 * 86_400 * 1_000_000_000
+LEDGER_PRUNE_INTERVAL_S = 6 * 3600
+LEDGER_PRUNE_BATCH = 2000
+
+
+def reclaim_free_pages(db, *, min_free_bytes=8 * 1024 * 1024, min_free_ratio=0.2):
+    """Return deleted rows' pages to the filesystem (one VACUUM converts to incremental auto-vacuum). Never raises."""
+    try:
+        if db.in_transaction:
+            return 0
+        page_size = db.execute("PRAGMA page_size").fetchone()[0]
+        free = db.execute("PRAGMA freelist_count").fetchone()[0]
+        total = db.execute("PRAGMA page_count").fetchone()[0]
+        if free * page_size < min_free_bytes or free < total * min_free_ratio:
+            return 0
+        if db.execute("PRAGMA auto_vacuum").fetchone()[0] != 2:
+            db.execute("PRAGMA auto_vacuum = 2")
+            db.execute("VACUUM")
+        else:
+            db.execute("PRAGMA incremental_vacuum").fetchall()
+        return free - db.execute("PRAGMA freelist_count").fetchone()[0]
+    except sqlite3.Error:
+        return 0
 
 
 def backoff_delay(failures):
@@ -382,6 +408,7 @@ class MT5MarketExecution:
         self._contracts = {}
         self._events = None
         self._live_receipt = None
+        self._next_prune = time.monotonic() + LEDGER_PRUNE_INTERVAL_S
 
     async def __aenter__(self):
         path = self.config.intent_path
@@ -416,6 +443,7 @@ class MT5MarketExecution:
                 "position_id INTEGER, recorded_ns INTEGER NOT NULL, clock_offset_ns INTEGER, "
                 "PRIMARY KEY (scope, intent))"
             )
+            self.prune_settled(force=True, startup=True)
             await self.gateway.__aenter__()
             account = self.gateway.account
             if (type(account.get("margin_mode")) is not int
@@ -452,6 +480,67 @@ class MT5MarketExecution:
         except BaseException:
             await self.__aexit__()
             raise
+
+    def _adopt_unstamped(self, stamp_ns):
+        """Give settled rows that have no settlement time (written before the retention existed, or by hand) one."""
+        self._db.execute("BEGIN IMMEDIATE")
+        try:
+            self._db.execute(
+                "CREATE TABLE IF NOT EXISTS ledger_settlement (scope TEXT NOT NULL, kind TEXT NOT NULL, "
+                "key TEXT NOT NULL, settled_ns INTEGER NOT NULL, PRIMARY KEY (scope, kind, key))")
+            self._db.execute(
+                "INSERT OR IGNORE INTO ledger_settlement SELECT scope, 'intent', intent, ? FROM market_intents "
+                "WHERE scope = ? AND pending = 0", (stamp_ns, self._scope))
+            self._db.execute(
+                "INSERT OR IGNORE INTO ledger_settlement SELECT scope, 'binding', CAST(venue_ticket AS TEXT), ? "
+                "FROM confirmed_order_bindings WHERE scope = ?", (stamp_ns, self._scope))
+            self._db.execute("COMMIT")
+        except BaseException:
+            self._db.execute("ROLLBACK")
+            raise
+
+    def prune_settled(self, *, now_ns=None, force=False, startup=False):
+        """Delete settled intents, order bindings and broker times older than the ledger retention.
+
+        Unresolved intents (pending = 1) are never touched, so the fatal-stop latch and recovery are unaffected.
+        Rows without a settlement time are stamped first: at startup they retire within a week (they predate the
+        retention), later ones get a full window. Returns the number of rows removed.
+        """
+        tick = time.monotonic()
+        if not force and tick < self._next_prune:
+            return 0
+        self._next_prune = tick + LEDGER_PRUNE_INTERVAL_S
+        now = time.time_ns() if now_ns is None else now_ns
+        self._adopt_unstamped(now - (LEDGER_RETENTION_NS - LEDGER_LEGACY_GRACE_NS) if startup else now)
+        cutoff = now - LEDGER_RETENTION_NS
+        removed = 0
+        statements = (
+            ("DELETE FROM market_intents WHERE rowid IN (SELECT m.rowid FROM market_intents m JOIN ledger_settlement s "
+             "ON s.scope = m.scope AND s.kind = 'intent' AND s.key = m.intent "
+             "WHERE m.scope = ? AND m.pending = 0 AND s.settled_ns < ? LIMIT ?)"),
+            ("DELETE FROM confirmed_order_bindings WHERE rowid IN (SELECT b.rowid FROM confirmed_order_bindings b "
+             "JOIN ledger_settlement s ON s.scope = b.scope AND s.kind = 'binding' "
+             "AND s.key = CAST(b.venue_ticket AS TEXT) WHERE b.scope = ? AND s.settled_ns < ? LIMIT ?)"),
+            ("DELETE FROM confirmed_broker_times WHERE rowid IN (SELECT rowid FROM confirmed_broker_times "
+             "WHERE scope = ? AND utc_ns < ? LIMIT ?)"),
+            ("DELETE FROM ledger_settlement WHERE rowid IN (SELECT rowid FROM ledger_settlement "
+             "WHERE scope = ? AND settled_ns < ? LIMIT ?)"),
+        )
+        for index, statement in enumerate(statements):
+            while True:
+                self._db.execute("BEGIN IMMEDIATE")
+                try:
+                    count = self._db.execute(statement, (self._scope, cutoff, LEDGER_PRUNE_BATCH)).rowcount
+                    self._db.execute("COMMIT")
+                except BaseException:
+                    self._db.execute("ROLLBACK")
+                    raise
+                removed += count if index < 3 else 0
+                if count < LEDGER_PRUNE_BATCH:
+                    break
+        if removed:
+            reclaim_free_pages(self._db)
+        return removed
 
     async def __aexit__(self, *_):
         try:
@@ -621,18 +710,28 @@ class MT5MarketExecution:
             raise MT5GatewayError("CLOCK_CONFLICT", "Known MT5 record changed its original broker time")
         return match[1]
 
+    def _stamp_settled(self, kind, key):
+        """Best effort inside the settling transaction; an unstamped row is adopted by the next prune."""
+        try:
+            self._db.execute("INSERT OR REPLACE INTO ledger_settlement VALUES (?, ?, ?, ?)",
+                             (self._scope, kind, key, time.time_ns()))
+        except sqlite3.OperationalError:
+            pass
+
     def _settle(self, request_key, client_id, outcome, *, raw_outcome):
         self._db.execute("BEGIN IMMEDIATE")
         try:
             if outcome.order_id is not None:
                 self._db.execute("INSERT INTO confirmed_order_bindings VALUES (?, ?, ?)",
                                  (self._scope, outcome.order_id, client_id))
+                self._stamp_settled("binding", str(outcome.order_id))
                 if raw_outcome is not None:
                     self._save_broker_times(raw_outcome, outcome)
             if self._db.execute(
                     "UPDATE market_intents SET pending = 0 WHERE scope = ? AND intent = ? AND pending = 1",
                     (self._scope, request_key)).rowcount != 1:
                 raise RuntimeError("MT5 intent result could not be durably recorded")
+            self._stamp_settled("intent", request_key)
             self._db.execute("DELETE FROM market_intent_recovery WHERE scope=? AND intent=?",
                              (self._scope, request_key))
             self._db.execute("COMMIT")
