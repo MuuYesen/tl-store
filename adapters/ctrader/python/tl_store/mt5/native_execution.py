@@ -4,6 +4,7 @@ import asyncio
 from datetime import datetime
 from decimal import Decimal
 import logging
+import sys
 import time
 
 from nautilus_trader import model as m
@@ -66,7 +67,18 @@ class MT5ExecutionClient(ExecutionClient):
             self._emit_funds(account)
             if self.options.on_startup_positions is not None:
                 self.options.on_startup_positions(reports)
-        except BaseException:
+        except BaseException as error:
+            LOG.error(
+                "MT5 execution client connection failed: %s: %s",
+                type(error).__name__,
+                error,
+                exc_info=error,
+            )
+            print(
+                f"MT5 execution client connection failed: {type(error).__name__}: {error}",
+                file=sys.stderr,
+                flush=True,
+            )
             await transport.__aexit__()
             self.transport = self._reconciler = None
             raise
