@@ -111,9 +111,8 @@ class MT5ExecutionClient(ExecutionClient):
         balance = m.AccountBalance(m.Money.from_decimal(total, currency),
                                    m.Money.from_decimal(locked, currency),
                                    m.Money.from_decimal(total - locked, currency))
-        mt5 = {"equity": str(equity), "margin": str(margin), "margin_free": str(free)}
-        # Broker-neutral account block (generic ACCOUNT_OBSERVATION v2): the same sample in standard
-        # fields so a consumer needs no knowledge of this broker's keys. ``account_ts_ns`` is stamped
+        # Broker-neutral account block (generic ACCOUNT_OBSERVATION v2): the only record of this sample
+        # (log volume: the broker-shaped ``mt5_funds`` / ``mt5_open_positions`` copies are no longer written). ``account_ts_ns`` is stamped
         # by ``_emit_funds`` with the event clock; positions are added by ``_observe_account``.
         v2 = {"version": 2,
               "account": {"currency": account["currency"], "equity": str(equity), "available_margin": str(free),
@@ -133,7 +132,7 @@ class MT5ExecutionClient(ExecutionClient):
                 profit = None
             if profit is not None:
                 v2["account"]["unrealized_pnl"] = str(profit)
-        return balance, {"mt5_funds": mt5, "observation_v2": v2}
+        return balance, {"observation_v2": v2}
 
     def _emit_funds(self, account, *, source_ns=None):
         balance, raw = account
@@ -202,7 +201,6 @@ class MT5ExecutionClient(ExecutionClient):
         except (MT5GatewayError, TimeoutError, KeyError, TypeError, ValueError):
             proof = None
         if proof is not None:
-            funds[1]["mt5_open_positions"] = proof
             funds[1]["observation_v2"].update(self._positions_v2(gateway, proof))
         if not self._account_observation_needed:
             self._emit_funds(funds, source_ns=observed_ns)

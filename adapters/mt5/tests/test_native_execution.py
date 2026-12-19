@@ -338,11 +338,12 @@ def test_account_query_preserves_unfiltered_native_positions(tmp_path):
             before = len(calls)
             await client._query_account(None)
             assert calls[before:] == [('account', {"with_full_positions": True}), ('positions', {})]
-            proof = outputs[-1][1][-1]['mt5_open_positions']
-            assert proof['scope'] == 'full_account'
-            assert proof['account_id'] == 53092700
-            assert proof['account_ts_ns'] <= proof['positions_ts_ns']
-            assert proof['positions'] == []
+            raw = outputs[-1][1][-1]
+            assert set(raw) == {'observation_v2'}  # no broker-shaped duplicate of the same sample
+            block = raw['observation_v2']
+            assert block['positions_complete'] is True
+            assert block['account_ts_ns'] <= block['positions_ts_ns']
+            assert block['positions'] == []
         finally:
             await client._disconnect()
     run_case(tmp_path, scenario, clock_facts=True)
@@ -357,8 +358,8 @@ def test_verified_fill_schedules_nonblocking_full_account_read(tmp_path):
             await client._submit_order(buy(orders, "C01"))
             assert outputs[-1][0] == "generate_order_filled"
             await asyncio.wait_for(client._account_observation_task, timeout=1)
-            positions = outputs[-1][1][-1]["mt5_open_positions"]
-            assert positions["scope"] == "full_account"
+            positions = outputs[-1][1][-1]["observation_v2"]
+            assert positions["positions_complete"] is True
             assert calls[-2:] == [("account", {"with_full_positions": True}), ("positions", {})]
             assert sum(op == "send" for op, _ in calls) == 1
         finally:
@@ -417,7 +418,8 @@ def test_post_fill_observation_omits_unproven_positions(tmp_path):
             await client._submit_order(buy(orders, "C01"))
             await asyncio.wait_for(client._account_observation_task, timeout=1)
             assert outputs[-1][0] == "generate_account_state"
-            assert "mt5_open_positions" not in outputs[-1][1][-1]
+            assert outputs[-1][1][-1]["observation_v2"]["positions_complete"] is False
+            assert "positions" not in outputs[-1][1][-1]["observation_v2"]
         finally:
             await client._disconnect()
     run_case(tmp_path, scenario, clock_facts=True, replies=replies)
@@ -460,17 +462,13 @@ def test_account_observation_carries_broker_neutral_v2_block(tmp_path):
             await asyncio.wait_for(client._account_observation_task, timeout=1)
             raw = outputs[-1][1][-1]
             block = raw["observation_v2"]
-            funds, proof = raw["mt5_funds"], raw["mt5_open_positions"]
-            # Same sample as the legacy keys, expressed in standard names.
-            assert block["account"]["equity"] == funds["equity"]
-            assert block["account"]["available_margin"] == funds["margin_free"]
-            assert block["account"]["margin_used"] == funds["margin"]
-            assert block["account_ts_ns"] == proof["account_ts_ns"]
+            assert set(raw) == {"observation_v2"}
+            account = block["account"]
+            assert Decimal(account["equity"]) - Decimal(account["margin_used"]) == Decimal(account["available_margin"])
+            assert block["account_ts_ns"] <= block["positions_ts_ns"]
             assert block["positions_complete"] is True and block["positions_method"] == "open_price"
-            assert block["positions_ts_ns"] == proof["positions_ts_ns"]
-            total = sum(Decimal(p["market_value"]) for p in block["positions"])
-            assert total == sum(Decimal(p["volume"]) * Decimal(p["contract_size"]) * Decimal(p["price_open"])
-                                for p in proof["positions"])
+            assert all(Decimal(p["market_value"]) == Decimal(p["qty"]) * Decimal(p["avg_price"])
+                       for p in block["positions"])
             assert all(p["valuation"]["method"] == "open_price" for p in block["positions"])
         finally:
             await client._disconnect()
@@ -549,11 +547,10 @@ def test_combined_account_and_positions_uses_one_rpc_and_preserves_native_clocks
             raw = outputs[-1][1][-1]
             assert raw["observation_v2"]["account_ts_ns"] == stamped["account_ts_ns"]
             if positions is None:
-                assert "mt5_open_positions" not in raw
+                assert raw["observation_v2"]["positions_complete"] is False
             else:
-                proof = raw["mt5_open_positions"]
-                assert proof["positions"] == []
-                assert proof["positions_ts_ns"] == stamped["positions_ts_ns"]
+                assert raw["observation_v2"]["positions"] == []
+                assert raw["observation_v2"]["positions_ts_ns"] == stamped["positions_ts_ns"]
         finally:
             await client._disconnect()
 
@@ -583,8 +580,7 @@ def test_combined_account_preserves_optional_native_balance(tmp_path, native_bal
             account = raw["observation_v2"]["account"]
             assert account.get("balance") == expected
             assert ("balance" in account) == (expected is not None)
-            assert account["equity"] == raw["mt5_funds"]["equity"]
-            assert account["available_margin"] == raw["mt5_funds"]["margin_free"]
+            assert Decimal(account["equity"]) - Decimal(account["margin_used"]) == Decimal(account["available_margin"])
         finally:
             await client._disconnect()
 
@@ -614,8 +610,7 @@ def test_combined_account_preserves_optional_native_balance(tmp_path, native_bal
             account = raw["observation_v2"]["account"]
             assert account.get("balance") == expected
             assert ("balance" in account) == (expected is not None)
-            assert account["equity"] == raw["mt5_funds"]["equity"]
-            assert account["available_margin"] == raw["mt5_funds"]["margin_free"]
+            assert Decimal(account["equity"]) - Decimal(account["margin_used"]) == Decimal(account["available_margin"])
         finally:
             await client._disconnect()
 
