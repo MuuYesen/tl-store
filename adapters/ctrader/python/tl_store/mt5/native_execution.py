@@ -294,6 +294,34 @@ class MT5ExecutionClient(ExecutionClient):
                 raise MT5GatewayError("UNPROVEN_ORDER", "Strategy recovery requires journal-bound order history")
         return snapshot, start
 
+    async def daily_settlement(self, window):
+        """``tl_store.settlement.DailySettlementSource``: official fills, open positions, account and non-trading
+        cash flows of ``window``. Read-only; any failed part is ``None`` with ``complete`` false (never raises)."""
+        from ..settlement import collect
+        from .daily_settlement import window_flows
+
+        async def reports():
+            snapshot, _ = await self._snapshot(start=window.from_ns, end=window.to_ns)
+            return snapshot.fills, snapshot.positions
+
+        async def flows():
+            if self.transport is None:
+                raise MT5GatewayError("DISCONNECTED", "MT5 settlement is not connected")
+            async with self.transport._lock, asyncio.timeout(self.options.timeout):
+                return await window_flows(self.transport.gateway.request, window, ccy=self.options.currency)
+
+        async def account():
+            if self.transport is None:
+                raise MT5GatewayError("DISCONNECTED", "MT5 settlement is not connected")
+            async with self.transport._lock, asyncio.timeout(self.options.timeout):
+                raw = await self.transport.gateway.request("account")
+            balance, _ = self._project_account(raw)
+            now = self.clock.timestamp_ns()
+            return m.AccountState(self.account_id, m.AccountType.MARGIN, [balance], [], True, UUID4(), now, now,
+                                  base_currency=self.base_currency)
+
+        return await collect(reports=reports, flows=flows, account=account)
+
     async def _generate_mass_status(self, lookback_mins):
         snapshot, start = await self._snapshot(lookback_mins=lookback_mins)
         status = m.ExecutionMassStatus(self._native_client_id, self.account_id, self.venue,

@@ -49,16 +49,19 @@ class Gateway:
         return self.pages.get(params["start"], [])
 
 
-def test_range_is_fetched_as_daily_pages_and_split_into_fills_and_flows():
-    gw = Gateway({0: [deal(9, 2, 50, 5)], 86400: [deal(10, 0, 3, 86_500_000), deal(10, 0, 3, 86_500_000)]})
-    out = asyncio.run(ds.daily_settlement(gw, 0, 172800, ccy="USD"))
+def window(days):
+    from tl_store.settlement import SettlementWindow
+    return SettlementWindow(0, days * 86_400 * 10**9)
+
+
+def test_window_flows_pages_by_day_and_keeps_only_non_trading_deals():
+    gw = Gateway({0: [deal(9, 2, 50, 5), deal(8, 0, 1, 6)], 86400: [deal(10, 12, 2, 86_500_000)]})
+    flows = asyncio.run(ds.window_flows(gw.request, window(2), ccy="USD"))
     assert [c[1:] for c in gw.calls] == [(0, 86400), (86400, 172800)]
-    assert out["complete"] == {"fills": True, "flows": True}
-    assert [f["kind"] for f in out["flows"]] == ["deposit"] and out["flows"][0]["ccy"] == "USD"
-    assert [d["ticket"] for d in out["fills"]] == [10]
+    assert [(f["id"], f["kind"], f["ccy"]) for f in flows] == [("9", "deposit", "USD"), ("10", "interest", "USD")]
 
 
-def test_failed_page_marks_everything_incomplete_instead_of_partial():
+def test_failed_page_raises_so_the_caller_reports_not_obtained():
     gw = Gateway({0: [deal(9, 2, 50)]}, fail_at=2)
-    out = asyncio.run(ds.daily_settlement(gw, 0, 172800, ccy="USD"))
-    assert out["complete"] == {"fills": False, "flows": False} and out["flows"] == [] and "gateway down" in out["error"]
+    with pytest.raises(RuntimeError):
+        asyncio.run(ds.window_flows(gw.request, window(2), ccy="USD"))

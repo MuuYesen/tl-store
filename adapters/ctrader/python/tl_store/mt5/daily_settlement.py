@@ -1,7 +1,9 @@
 """MT5 official daily records for the TradeLearn ``broker_daily`` log record.
 
-Read-only: ``deals`` history of the window on the account's own gateway endpoint (a range may be up to 31 days;
-the unprojected rows keep trading deals, unlike the Collector's account-flow scope). Windows beyond one day are paged. The adapter only returns official facts; TradeLearn writes the record.
+Read-only: ``deals`` history of the window through the gateway the execution client already holds (a range may be
+up to 31 days; windows beyond one day are paged). The protocol and result shapes are ``tl_store.settlement``; this module
+only classifies MT5 deals. ``MT5ExecutionClient.daily_settlement`` composes it with the official reconciliation reports.
+The adapter only returns official facts; TradeLearn writes the record.
 Non-trading deals become ``broker_flows`` items (kind is the closed set of the log format); anything that cannot be
 classified is ``unclassified``, never dropped and never guessed as a deposit or withdrawal.
 """
@@ -80,15 +82,14 @@ async def fetch_window(gateway, start_s, end_s):
     return rows
 
 
-async def daily_settlement(gateway, start_s, end_s, *, ccy):
-    """Official deals of the window as ``{"fills": [...], "flows": [...], "complete": {...}}``.
+async def window_flows(request, window, *, ccy):
+    """Classified non-trading deals of ``window`` (raises on any page failure; the caller turns that into 'not obtained')."""
+    start_s = window.from_ns // 10**9
+    end_s = (window.to_ns + 10**9 - 1) // 10**9
+    deals = await fetch_window(_Gateway(request), start_s, end_s)
+    return tuple(build_flows(deals, ccy=ccy))
 
-    ``fills`` are raw trading deals for TradeLearn's FillReport mapping. A failed page leaves ``complete`` false
-    for both fills and flows (partial history proves nothing); ``error`` carries the reason.
-    """
-    try:
-        deals = await fetch_window(gateway, start_s, end_s)
-        flows = build_flows(deals, ccy=ccy)
-    except Exception as error:  # incomplete evidence is a state, not a crash of the close sample
-        return {"fills": [], "flows": [], "complete": {"fills": False, "flows": False}, "error": repr(error)}
-    return {"fills": trading_deals(deals), "flows": flows, "complete": {"fills": True, "flows": True}}
+
+class _Gateway:
+    def __init__(self, request):
+        self.request = request
