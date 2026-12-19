@@ -19,9 +19,11 @@ def test_balance_sign_decides_deposit_or_withdrawal():
 def test_non_trading_kinds_and_unknown_never_become_cash_flows():
     assert ds.classify_flow(deal(1, 12, 1.2))["kind"] == "interest"
     assert ds.classify_flow(deal(2, 4, -3))["kind"] == "fee"
-    assert ds.classify_flow(deal(3, 3, 500))["kind"] == "unclassified"  # credit
-    assert ds.classify_flow(deal(4, 99, 7))["kind"] == "unclassified"  # unknown native type
+    assert ds.classify_flow(deal(3, 3, 500))["kind"] == "deposit"  # credit is external, as in the strategy flow monitor
+    assert ds.classify_flow(deal(3, 3, 500))["native_type"] == "deal_type_3"
+    assert [ds.classify_flow(deal(i, t, 1))["kind"] for i, t in enumerate((5, 6, 99))] == ["unclassified"] * 3
     assert ds.classify_flow(deal(5, 0, 7)) is None and ds.classify_flow(deal(6, 1, 7)) is None
+    assert ds.classify_flow(deal(7, 13, -2))["kind"] == "correction"  # canceled-trade reversal: performance item
 
 
 def test_amount_is_decimal_text_and_missing_type_is_rejected():

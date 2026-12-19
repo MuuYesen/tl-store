@@ -11,16 +11,14 @@ from decimal import Decimal
 
 PAGE_SECONDS = 86400
 
-# MT5 ENUM_DEAL_TYPE
+# MT5 ENUM_DEAL_TYPE. The classes follow the strategy runtime's existing account-flow rules
+# (``mt5_flow_monitor``: BALANCE and CREDIT are external cash flows, CHARGE/COMMISSION*/INTEREST/DIVIDEND*/TAX and the
+# canceled-trade reversals are performance items, CORRECTION and BONUS stay unclassified): one rule set, not a second.
 BUY, SELL = 0, 1
-_KIND = {
-    2: None,  # BALANCE: sign decides deposit / withdrawal
-    3: "unclassified",  # CREDIT: broker credit changes equity without cash; not guessed
-    4: "fee", 5: "correction", 6: "bonus",
-    7: "fee", 8: "fee", 9: "fee", 10: "fee", 11: "fee",  # COMMISSION*
-    12: "interest", 15: "dividend", 16: "dividend", 17: "tax",
-}
-_TRADE_TYPES = {BUY, SELL, 13, 14}  # 13/14: canceled BUY/SELL, still trading records
+EXTERNAL_TYPES = {2, 3}  # sign decides deposit / withdrawal; native_type keeps BALANCE vs CREDIT
+_PERFORMANCE_KIND = {4: "fee", 7: "fee", 8: "fee", 9: "fee", 10: "fee", 11: "fee", 12: "interest",
+                     13: "correction", 14: "correction", 15: "dividend", 16: "dividend", 17: "tax"}
+_TRADE_TYPES = {BUY, SELL}
 
 
 def _dec(value):
@@ -36,9 +34,11 @@ def classify_flow(deal):
         return None
     # Non-trading deals move money in ``profit``; fee-like deals may carry it in commission/fee/swap.
     amount = sum((_dec(deal.get(key, 0)) for key in ("profit", "commission", "fee", "swap")), Decimal(0))
-    kind = _KIND.get(deal_type, "unclassified")
-    if deal_type == 2:
+    if deal_type in EXTERNAL_TYPES:
         kind = "deposit" if amount > 0 else "withdrawal" if amount < 0 else "unclassified"
+    else:
+        kind = _PERFORMANCE_KIND.get(deal_type, "unclassified")  # CORRECTION, BONUS and unknown types
+
     return {"id": str(deal["ticket"]), "at_ns": int(deal["time_msc"]) * 1_000_000, "kind": kind,
             "amount": format(amount, "f"), "native_type": f"deal_type_{deal_type}"}
 
