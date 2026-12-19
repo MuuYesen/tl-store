@@ -12,7 +12,7 @@ from decimal import Decimal
 PAGE_SECONDS = 86400
 
 # MT5 ENUM_DEAL_TYPE. The classes follow the strategy runtime's existing account-flow rules
-# (``mt5_flow_monitor``: BALANCE and CREDIT are external cash flows, CHARGE/COMMISSION*/INTEREST/DIVIDEND*/TAX and the
+# (account-flow monitor: BALANCE and CREDIT are external cash flows, CHARGE/COMMISSION*/INTEREST/DIVIDEND*/TAX and the
 # canceled-trade reversals are performance items, CORRECTION and BONUS stay unclassified): one rule set, not a second.
 BUY, SELL = 0, 1
 EXTERNAL_TYPES = {2, 3}  # sign decides deposit / withdrawal; native_type keeps BALANCE vs CREDIT

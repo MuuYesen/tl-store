@@ -13,7 +13,7 @@ Wire shape (Open API JSON, ``depositWithdraw`` rows): ``operationType``, ``balan
 from decimal import Decimal
 
 WEEK_MS = 7 * 86_400_000
-# Same table as the Batcher's cTrader classification (monitor_core native_daily_provider), one rule set.
+# One rule set: the same operation table the platform's balance-history classification uses.
 EXTERNAL_DIRECTION = {0: 1, 1: -1, 30: -1, 31: 1, 32: -1, 33: 1, 36: 1, 37: -1}
 PERFORMANCE_OPERATIONS = frozenset((*range(3, 19), 21, 22, 27, 28, 29, 34, 35))
 
