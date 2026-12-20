@@ -492,6 +492,12 @@ class MT5ExecutionClient(ExecutionClient):
                 venue_order, self.account_id, UUID4(), outcome.accepted_ns,
                 self.clock.timestamp_ns(), True,
             ))
+        elif not placed:
+            # Nautilus requires the venue acceptance before any fill: an order the gateway never announced as
+            # placed (an immediate market fill) is accepted here, at the broker's own order-setup time.
+            self.generate_order_accepted(
+                order, venue_order,
+                outcome.accepted_ns if outcome.accepted_ns is not None else self.clock.timestamp_ns())
         instrument = self.transport._contracts[symbol].instrument
         for fill in outcome.fills:
             qty = m.Quantity.from_str(format(fill.quantity, f".{instrument.size_precision}f"))

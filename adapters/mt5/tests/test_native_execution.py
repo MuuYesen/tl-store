@@ -101,7 +101,7 @@ def test_factory_publishes_real_native_fill_from_broker_facts_and_normalizes_tim
             await client._submit_order(buy(orders, "C01"))
             names = [name for name, _ in outputs]
             assert names == ["_handle_instrument", "generate_account_state", "generate_order_submitted",
-                             "generate_order_filled"]
+                             "generate_order_accepted", "generate_order_filled"]
             event = outputs[-1][1]
             assert event[1:4] == (m.VenueOrderId("77"), m.PositionId("999"), m.TradeId("78"))
             assert event[4].as_decimal() == Decimal("0.02")
@@ -227,7 +227,7 @@ def test_native_output_failure_keeps_confirmed_broker_intent_latched(tmp_path):
             await client._connect()
             with pytest.raises(MT5GatewayError, match="OUTCOME_UNKNOWN"):
                 await client._submit_order(buy(orders, "C01"))
-            assert outputs[-1][0] == "generate_order_submitted"
+            assert outputs[-1][0] == "generate_order_accepted"  # accepted before the fill that could not be queued
         finally:
             await client._disconnect()
         with pytest.raises(MT5GatewayError, match="OUTCOME_UNKNOWN"):
@@ -319,7 +319,13 @@ def test_placed_transaction_is_independent_of_terminal_polling(tmp_path, state, 
         try:
             await client._connect()
             await client._submit_order(buy(orders, "C01"))
-            assert observed == ([((FIXTURE_STAMP_MS - 1) * 1_000_000, False)] if accepted else [])
+            if accepted:
+                assert observed == [((FIXTURE_STAMP_MS - 1) * 1_000_000, False)]  # announced as placed: at once
+            else:
+                # Never announced as placed: accepted from the confirmed outcome (after the deals query), before
+                # the fill, so the order always has OrderAccepted ahead of OrderFilled.
+                assert len(observed) == 1 and observed[0][1] is True
+                names = [name for name, _ in outputs]
             assert outputs[-1][0] == "generate_order_filled"
         finally:
             await client._disconnect()
@@ -679,3 +685,19 @@ def test_unreadable_session_report_never_blocks_the_order(tmp_path):
         finally:
             await client._disconnect()
     run_case(tmp_path, scenario, clock_facts=True, broker=unavailable)
+
+
+def test_an_order_filled_without_a_placed_announcement_is_accepted_before_its_fill(tmp_path):
+    """Nautilus needs OrderAccepted ahead of OrderFilled; an immediate market fill is accepted from the outcome."""
+    async def scenario(config, calls):
+        client, orders = native_client(config)
+        outputs = observe_native_outputs(client)
+        try:
+            await client._connect()
+            await client._submit_order(buy(orders, "C01"))
+            names = [name for name, _ in outputs]
+            assert names.index("generate_order_submitted") < names.index("generate_order_accepted") \
+                < names.index("generate_order_filled")
+        finally:
+            await client._disconnect()
+    run_case(tmp_path, scenario, clock_facts=True)
