@@ -132,13 +132,13 @@ class MT5ExecutionClient(ExecutionClient):
                 profit = None
             if profit is not None:
                 v2["account"]["unrealized_pnl"] = str(profit)
-        return balance, {"observation_v2": v2}
+        return balance, {"account_facts": v2}
 
     def _emit_funds(self, account, *, source_ns=None):
         balance, raw = account
         if source_ns is None:
             source_ns = self.clock.timestamp_ns()
-        raw["observation_v2"]["account_ts_ns"] = source_ns
+        raw["account_facts"]["account_ts_ns"] = source_ns
         self.generate_account_state([balance], [], True, source_ns, raw)
 
     async def _query_account(self, command):
@@ -201,7 +201,7 @@ class MT5ExecutionClient(ExecutionClient):
         except (MT5GatewayError, TimeoutError, KeyError, TypeError, ValueError):
             proof = None
         if proof is not None:
-            funds[1]["observation_v2"].update(self._positions_v2(gateway, proof))
+            funds[1]["account_facts"].update(self._positions_v2(gateway, proof))
         if not self._account_observation_needed:
             self._emit_funds(funds, source_ns=observed_ns)
 

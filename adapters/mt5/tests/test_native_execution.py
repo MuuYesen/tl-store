@@ -339,8 +339,8 @@ def test_account_query_preserves_unfiltered_native_positions(tmp_path):
             await client._query_account(None)
             assert calls[before:] == [('account', {"with_full_positions": True}), ('positions', {})]
             raw = outputs[-1][1][-1]
-            assert set(raw) == {'observation_v2'}  # no broker-shaped duplicate of the same sample
-            block = raw['observation_v2']
+            assert set(raw) == {'account_facts'}  # no broker-shaped duplicate of the same sample
+            block = raw['account_facts']
             assert block['positions_complete'] is True
             assert block['account_ts_ns'] <= block['positions_ts_ns']
             assert block['positions'] == []
@@ -358,7 +358,7 @@ def test_verified_fill_schedules_nonblocking_full_account_read(tmp_path):
             await client._submit_order(buy(orders, "C01"))
             assert outputs[-1][0] == "generate_order_filled"
             await asyncio.wait_for(client._account_observation_task, timeout=1)
-            positions = outputs[-1][1][-1]["observation_v2"]
+            positions = outputs[-1][1][-1]["account_facts"]
             assert positions["positions_complete"] is True
             assert calls[-2:] == [("account", {"with_full_positions": True}), ("positions", {})]
             assert sum(op == "send" for op, _ in calls) == 1
@@ -418,8 +418,8 @@ def test_post_fill_observation_omits_unproven_positions(tmp_path):
             await client._submit_order(buy(orders, "C01"))
             await asyncio.wait_for(client._account_observation_task, timeout=1)
             assert outputs[-1][0] == "generate_account_state"
-            assert outputs[-1][1][-1]["observation_v2"]["positions_complete"] is False
-            assert "positions" not in outputs[-1][1][-1]["observation_v2"]
+            assert outputs[-1][1][-1]["account_facts"]["positions_complete"] is False
+            assert "positions" not in outputs[-1][1][-1]["account_facts"]
         finally:
             await client._disconnect()
     run_case(tmp_path, scenario, clock_facts=True, replies=replies)
@@ -455,14 +455,14 @@ def test_account_observation_carries_broker_neutral_v2_block(tmp_path):
         outputs = observe_native_outputs(client)
         try:
             await client._connect()
-            startup = outputs[-1][1][-1]["observation_v2"]
+            startup = outputs[-1][1][-1]["account_facts"]
             assert startup["version"] == 2 and startup["positions_complete"] is False
             assert startup["account_ts_ns"] == outputs[-1][1][-2]
             await client._submit_order(buy(orders, "C01"))
             await asyncio.wait_for(client._account_observation_task, timeout=1)
             raw = outputs[-1][1][-1]
-            block = raw["observation_v2"]
-            assert set(raw) == {"observation_v2"}
+            block = raw["account_facts"]
+            assert set(raw) == {"account_facts"}
             account = block["account"]
             assert Decimal(account["equity"]) - Decimal(account["margin_used"]) == Decimal(account["available_margin"])
             assert block["account_ts_ns"] <= block["positions_ts_ns"]
@@ -517,7 +517,7 @@ def test_account_observation_reports_native_profit_when_valid(tmp_path, profit, 
         outputs = observe_native_outputs(client)
         try:
             await client._connect()
-            block = outputs[-1][1][-1]['observation_v2']['account']
+            block = outputs[-1][1][-1]['account_facts']['account']
             assert block.get('unrealized_pnl') == expected
             assert ('unrealized_pnl' in block) == (expected is not None)
         finally:
@@ -545,12 +545,12 @@ def test_combined_account_and_positions_uses_one_rpc_and_preserves_native_clocks
             await client._query_account(None)
             assert calls[before:] == [("account", {"with_full_positions": True})]
             raw = outputs[-1][1][-1]
-            assert raw["observation_v2"]["account_ts_ns"] == stamped["account_ts_ns"]
+            assert raw["account_facts"]["account_ts_ns"] == stamped["account_ts_ns"]
             if positions is None:
-                assert raw["observation_v2"]["positions_complete"] is False
+                assert raw["account_facts"]["positions_complete"] is False
             else:
-                assert raw["observation_v2"]["positions"] == []
-                assert raw["observation_v2"]["positions_ts_ns"] == stamped["positions_ts_ns"]
+                assert raw["account_facts"]["positions"] == []
+                assert raw["account_facts"]["positions_ts_ns"] == stamped["positions_ts_ns"]
         finally:
             await client._disconnect()
 
@@ -577,7 +577,7 @@ def test_combined_account_preserves_optional_native_balance(tmp_path, native_bal
         try:
             await client._query_account(None)
             raw = outputs[-1][1][-1]
-            account = raw["observation_v2"]["account"]
+            account = raw["account_facts"]["account"]
             assert account.get("balance") == expected
             assert ("balance" in account) == (expected is not None)
             assert Decimal(account["equity"]) - Decimal(account["margin_used"]) == Decimal(account["available_margin"])
@@ -607,7 +607,7 @@ def test_combined_account_preserves_optional_native_balance(tmp_path, native_bal
         try:
             await client._query_account(None)
             raw = outputs[-1][1][-1]
-            account = raw["observation_v2"]["account"]
+            account = raw["account_facts"]["account"]
             assert account.get("balance") == expected
             assert ("balance" in account) == (expected is not None)
             assert Decimal(account["equity"]) - Decimal(account["margin_used"]) == Decimal(account["available_margin"])
