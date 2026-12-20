@@ -509,6 +509,8 @@ class MT5ExecutionClient(ExecutionClient):
 
 class MT5ExecutionClientFactory(ExecutionClientFactory):
     _tradelearn_order_groups = False
+    # Needs account polling: it publishes one AccountState at connect but not on its own afterwards.
+    _tradelearn_account_poll = True
 
     def __init__(self, options, *, qualification_only=False, on_stream_loss=None):
         if not isinstance(options, (MT5ExecutionConfig, MT5ReadOnlyExecutionConfig)):
