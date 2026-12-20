@@ -81,7 +81,7 @@ wheels = [
 
 [[package]]
 name = "tl-store"
-version = "0.2.1a17"
+version = "0.2.1a18"
 source = { editable = "." }
 dependencies = [
     { name = "nautilus-trader" },
