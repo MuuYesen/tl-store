@@ -89,9 +89,11 @@ class QuoteRecovery:
         if self.cursor is not None:
             previous, last = self.cursor
             if session != previous or sequence != last + 1:
-                if require_consecutive:
-                    code = "PROTOCOL_ERROR" if replay else "QUOTE_GAP"
-                    raise MT5GatewayError(code, "MT5 quote stream is not contiguous")
+                # A live gap makes the caller resubscribe from its cursor so the journal can fill it. A hole inside a
+                # replay page is already what the journal retained (the rows are gone), so it is reported the same
+                # way as any other gap: a gap frame, not a protocol error that kills the reader.
+                if require_consecutive and not replay:
+                    raise MT5GatewayError("QUOTE_GAP", "MT5 quote stream is not contiguous")
                 if session == previous and sequence <= last:
                     raise MT5GatewayError("PROTOCOL_ERROR", "MT5 quote cursor did not advance")
                 gap = dict(stream="quote", previous_session=previous, next_session=session)

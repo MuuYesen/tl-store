@@ -1052,6 +1052,73 @@ class CTraderExecutionClient(ExecutionClient):
             )
         return reports
 
+    async def daily_settlement(self, window):
+        """``tl_store.settlement.DailySettlementSource``: official fills of ``window``, open positions and the latest
+        reported account at the sampling instant, and the window's non-trading balance operations. Read-only; a failed
+        part is ``None`` (``complete`` false) and the call never raises."""
+        from ..settlement import collect
+        from .daily_settlement import window_flows
+
+        def reported_account():
+            account = self.cache.account(self.account_id)
+            event = None if account is None else account.last_event
+            if event is None or event.is_reported is not True:
+                raise ValueError("Reported cTrader account state unavailable")
+            return event
+
+        async def reports():
+            if self.transport is None:
+                raise ValueError("cTrader settlement is not connected")
+            fills = await self._window_fills(window)
+            positions = await self._generate_position_status_reports(object())
+            return fills, tuple(positions)
+
+        async def flows():
+            if self.transport is None:
+                raise ValueError("cTrader settlement is not connected")
+            event = reported_account()
+            digits = event.balances[0].total.currency.precision  # rows may carry their own moneyDigits
+            return await window_flows(self.transport.request, window, money_digits=digits,
+                                      ccy=event.balances[0].total.currency.code)
+
+        async def account():
+            return reported_account()
+
+        return await collect(reports=reports, flows=flows, account=account)
+
+    async def _window_fills(self, window):
+        """Complete official fills of the window: truncated history pages are split, never taken as complete."""
+        start, end = window.from_ns // 1_000_000, (window.to_ns - 1) // 1_000_000
+        pending, unique, visits = [(start, end)], {}, 0
+        while pending:
+            low, high = pending.pop()
+            visits += 1
+            if visits > 256:
+                raise BufferError("cTrader history request budget exceeded")
+            reply = await self.transport.request("deals", {"fromTimestamp": low, "toTimestamp": high})
+            more = reply.get("hasMore")
+            if type(more) is not bool:
+                raise ValueError("Missing cTrader history coverage")
+            if more:
+                if low == high:
+                    raise BufferError("cTrader history truncates an indivisible millisecond")
+                middle = (low + high) // 2
+                pending.extend(((middle + 1, high), (low, middle)))
+                continue
+            for wire in reply.get("deal", []):
+                d = decode("deal", wire)
+                if unique.setdefault(d["deal_id"], wire) != wire:
+                    raise ValueError("Conflicting cTrader history identity")
+        init, reports = self.clock.timestamp_ns(), []
+        for wire in unique.values():
+            d = decode("deal", wire)
+            if d["symbol_id"] not in self.contracts or d["deal_status"] not in (2, 3):
+                continue
+            cid = self._venue_clients.get(d["order_id"])
+            reports.append(fill_report(wire, self.contracts[d["symbol_id"]], self.account_id,
+                                       self.options.economics, init, m.ClientOrderId(cid) if cid else None))
+        return tuple(sorted(reports, key=lambda r: (r.ts_event, str(r.trade_id))))
+
     async def _generate_position_status_reports(self, command):
         reports = []
         for raw in self._positions.values():

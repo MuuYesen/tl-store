@@ -70,7 +70,9 @@ class Gateway:
             assert params["execution"] is False
             if params["resume_after"]["sequence"] == 1:
                 return dict(execution=False, symbols=[], replay=[quote(3), quote(4)])
-            assert params["resume_after"]["sequence"] == 4
+            if params["resume_after"]["sequence"] == 10:  # the journal lost row 13 (queue overflow under load)
+                return dict(execution=False, symbols=[], replay=[quote(12), quote(14)])
+            assert params["resume_after"]["sequence"] in (4, 14)
             return dict(execution=False, symbols=[SYMBOL], active_ea_symbols=[SYMBOL])
         if op == "symbol_sessions":
             return {}
@@ -130,6 +132,27 @@ def test_replay_keeps_native_sequence_and_uncalibrated_quotes(clients):
                 await client._reader
         finally:
             await client._runtime.lifecycle('disconnect')
+
+    asyncio.run(run())
+
+
+def test_replay_hole_is_reported_as_gap_frame_not_protocol_error(clients):
+    create, gateways, data, _, instruments = clients
+
+    async def run():
+        client = create()
+        await client._runtime.connect()
+        try:
+            command = SimpleNamespace(instrument_id=instruments[0].id,
+                                      params={"resume_after": {"session": "s-1", "sequence": 10}})
+            await client._runtime.call_awaited("_subscribe_quotes", (command,))
+            records = [event.data for event in data if isinstance(getattr(event, "data", None), ObservationMetadata)]
+            quotes = [r.fields["source_sequence"] for r in records if r.kind == "quote"]
+            gaps = [r.fields for r in records if r.kind == "gap"]
+            assert quotes == [12, 14]
+            assert [(g["missing_from"], g["missing_to"]) for g in gaps if "missing_from" in g] == [(11, 11), (13, 13)]
+        finally:
+            await client._runtime.lifecycle("disconnect")
 
     asyncio.run(run())
 
