@@ -101,7 +101,7 @@ def test_factory_publishes_real_native_fill_from_broker_facts_and_normalizes_tim
             await client._submit_order(buy(orders, "C01"))
             names = [name for name, _ in outputs]
             assert names == ["_handle_instrument", "generate_account_state", "generate_order_submitted",
-                             "generate_order_filled"]
+                             "generate_order_accepted", "generate_order_filled"]
             event = outputs[-1][1]
             assert event[1:4] == (m.VenueOrderId("77"), m.PositionId("999"), m.TradeId("78"))
             assert event[4].as_decimal() == Decimal("0.02")
@@ -227,7 +227,7 @@ def test_native_output_failure_keeps_confirmed_broker_intent_latched(tmp_path):
             await client._connect()
             with pytest.raises(MT5GatewayError, match="OUTCOME_UNKNOWN"):
                 await client._submit_order(buy(orders, "C01"))
-            assert outputs[-1][0] == "generate_order_submitted"
+            assert outputs[-1][0] == "generate_order_accepted"  # accepted before the fill that could not be queued
         finally:
             await client._disconnect()
         with pytest.raises(MT5GatewayError, match="OUTCOME_UNKNOWN"):
@@ -319,7 +319,13 @@ def test_placed_transaction_is_independent_of_terminal_polling(tmp_path, state, 
         try:
             await client._connect()
             await client._submit_order(buy(orders, "C01"))
-            assert observed == ([((FIXTURE_STAMP_MS - 1) * 1_000_000, False)] if accepted else [])
+            if accepted:
+                assert observed == [((FIXTURE_STAMP_MS - 1) * 1_000_000, False)]  # announced as placed: at once
+            else:
+                # Never announced as placed: accepted from the confirmed outcome (after the deals query), before
+                # the fill, so the order always has OrderAccepted ahead of OrderFilled.
+                assert len(observed) == 1 and observed[0][1] is True
+                names = [name for name, _ in outputs]
             assert outputs[-1][0] == "generate_order_filled"
         finally:
             await client._disconnect()
@@ -338,11 +344,12 @@ def test_account_query_preserves_unfiltered_native_positions(tmp_path):
             before = len(calls)
             await client._query_account(None)
             assert calls[before:] == [('account', {"with_full_positions": True}), ('positions', {})]
-            proof = outputs[-1][1][-1]['mt5_open_positions']
-            assert proof['scope'] == 'full_account'
-            assert proof['account_id'] == 53092700
-            assert proof['account_ts_ns'] <= proof['positions_ts_ns']
-            assert proof['positions'] == []
+            raw = outputs[-1][1][-1]
+            assert set(raw) == {'account_facts'}  # no broker-shaped duplicate of the same sample
+            block = raw['account_facts']
+            assert block['positions_complete'] is True
+            assert block['account_ts_ns'] <= block['positions_ts_ns']
+            assert block['positions'] == []
         finally:
             await client._disconnect()
     run_case(tmp_path, scenario, clock_facts=True)
@@ -357,8 +364,8 @@ def test_verified_fill_schedules_nonblocking_full_account_read(tmp_path):
             await client._submit_order(buy(orders, "C01"))
             assert outputs[-1][0] == "generate_order_filled"
             await asyncio.wait_for(client._account_observation_task, timeout=1)
-            positions = outputs[-1][1][-1]["mt5_open_positions"]
-            assert positions["scope"] == "full_account"
+            positions = outputs[-1][1][-1]["account_facts"]
+            assert positions["positions_complete"] is True
             assert calls[-2:] == [("account", {"with_full_positions": True}), ("positions", {})]
             assert sum(op == "send" for op, _ in calls) == 1
         finally:
@@ -417,7 +424,8 @@ def test_post_fill_observation_omits_unproven_positions(tmp_path):
             await client._submit_order(buy(orders, "C01"))
             await asyncio.wait_for(client._account_observation_task, timeout=1)
             assert outputs[-1][0] == "generate_account_state"
-            assert "mt5_open_positions" not in outputs[-1][1][-1]
+            assert outputs[-1][1][-1]["account_facts"]["positions_complete"] is False
+            assert "positions" not in outputs[-1][1][-1]["account_facts"]
         finally:
             await client._disconnect()
     run_case(tmp_path, scenario, clock_facts=True, replies=replies)
@@ -453,24 +461,20 @@ def test_account_observation_carries_broker_neutral_v2_block(tmp_path):
         outputs = observe_native_outputs(client)
         try:
             await client._connect()
-            startup = outputs[-1][1][-1]["observation_v2"]
+            startup = outputs[-1][1][-1]["account_facts"]
             assert startup["version"] == 2 and startup["positions_complete"] is False
             assert startup["account_ts_ns"] == outputs[-1][1][-2]
             await client._submit_order(buy(orders, "C01"))
             await asyncio.wait_for(client._account_observation_task, timeout=1)
             raw = outputs[-1][1][-1]
-            block = raw["observation_v2"]
-            funds, proof = raw["mt5_funds"], raw["mt5_open_positions"]
-            # Same sample as the legacy keys, expressed in standard names.
-            assert block["account"]["equity"] == funds["equity"]
-            assert block["account"]["available_margin"] == funds["margin_free"]
-            assert block["account"]["margin_used"] == funds["margin"]
-            assert block["account_ts_ns"] == proof["account_ts_ns"]
+            block = raw["account_facts"]
+            assert set(raw) == {"account_facts"}
+            account = block["account"]
+            assert Decimal(account["equity"]) - Decimal(account["margin_used"]) == Decimal(account["available_margin"])
+            assert block["account_ts_ns"] <= block["positions_ts_ns"]
             assert block["positions_complete"] is True and block["positions_method"] == "open_price"
-            assert block["positions_ts_ns"] == proof["positions_ts_ns"]
-            total = sum(Decimal(p["market_value"]) for p in block["positions"])
-            assert total == sum(Decimal(p["volume"]) * Decimal(p["contract_size"]) * Decimal(p["price_open"])
-                                for p in proof["positions"])
+            assert all(Decimal(p["market_value"]) == Decimal(p["qty"]) * Decimal(p["avg_price"])
+                       for p in block["positions"])
             assert all(p["valuation"]["method"] == "open_price" for p in block["positions"])
         finally:
             await client._disconnect()
@@ -519,7 +523,7 @@ def test_account_observation_reports_native_profit_when_valid(tmp_path, profit, 
         outputs = observe_native_outputs(client)
         try:
             await client._connect()
-            block = outputs[-1][1][-1]['observation_v2']['account']
+            block = outputs[-1][1][-1]['account_facts']['account']
             assert block.get('unrealized_pnl') == expected
             assert ('unrealized_pnl' in block) == (expected is not None)
         finally:
@@ -547,13 +551,12 @@ def test_combined_account_and_positions_uses_one_rpc_and_preserves_native_clocks
             await client._query_account(None)
             assert calls[before:] == [("account", {"with_full_positions": True})]
             raw = outputs[-1][1][-1]
-            assert raw["observation_v2"]["account_ts_ns"] == stamped["account_ts_ns"]
+            assert raw["account_facts"]["account_ts_ns"] == stamped["account_ts_ns"]
             if positions is None:
-                assert "mt5_open_positions" not in raw
+                assert raw["account_facts"]["positions_complete"] is False
             else:
-                proof = raw["mt5_open_positions"]
-                assert proof["positions"] == []
-                assert proof["positions_ts_ns"] == stamped["positions_ts_ns"]
+                assert raw["account_facts"]["positions"] == []
+                assert raw["account_facts"]["positions_ts_ns"] == stamped["positions_ts_ns"]
         finally:
             await client._disconnect()
 
@@ -580,11 +583,10 @@ def test_combined_account_preserves_optional_native_balance(tmp_path, native_bal
         try:
             await client._query_account(None)
             raw = outputs[-1][1][-1]
-            account = raw["observation_v2"]["account"]
+            account = raw["account_facts"]["account"]
             assert account.get("balance") == expected
             assert ("balance" in account) == (expected is not None)
-            assert account["equity"] == raw["mt5_funds"]["equity"]
-            assert account["available_margin"] == raw["mt5_funds"]["margin_free"]
+            assert Decimal(account["equity"]) - Decimal(account["margin_used"]) == Decimal(account["available_margin"])
         finally:
             await client._disconnect()
 
@@ -611,11 +613,10 @@ def test_combined_account_preserves_optional_native_balance(tmp_path, native_bal
         try:
             await client._query_account(None)
             raw = outputs[-1][1][-1]
-            account = raw["observation_v2"]["account"]
+            account = raw["account_facts"]["account"]
             assert account.get("balance") == expected
             assert ("balance" in account) == (expected is not None)
-            assert account["equity"] == raw["mt5_funds"]["equity"]
-            assert account["available_margin"] == raw["mt5_funds"]["margin_free"]
+            assert Decimal(account["equity"]) - Decimal(account["margin_used"]) == Decimal(account["available_margin"])
         finally:
             await client._disconnect()
 
@@ -684,3 +685,19 @@ def test_unreadable_session_report_never_blocks_the_order(tmp_path):
         finally:
             await client._disconnect()
     run_case(tmp_path, scenario, clock_facts=True, broker=unavailable)
+
+
+def test_an_order_filled_without_a_placed_announcement_is_accepted_before_its_fill(tmp_path):
+    """Nautilus needs OrderAccepted ahead of OrderFilled; an immediate market fill is accepted from the outcome."""
+    async def scenario(config, calls):
+        client, orders = native_client(config)
+        outputs = observe_native_outputs(client)
+        try:
+            await client._connect()
+            await client._submit_order(buy(orders, "C01"))
+            names = [name for name, _ in outputs]
+            assert names.index("generate_order_submitted") < names.index("generate_order_accepted") \
+                < names.index("generate_order_filled")
+        finally:
+            await client._disconnect()
+    run_case(tmp_path, scenario, clock_facts=True)

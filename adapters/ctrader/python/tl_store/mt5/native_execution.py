@@ -111,9 +111,8 @@ class MT5ExecutionClient(ExecutionClient):
         balance = m.AccountBalance(m.Money.from_decimal(total, currency),
                                    m.Money.from_decimal(locked, currency),
                                    m.Money.from_decimal(total - locked, currency))
-        mt5 = {"equity": str(equity), "margin": str(margin), "margin_free": str(free)}
-        # Broker-neutral account block (generic ACCOUNT_OBSERVATION v2): the same sample in standard
-        # fields so a consumer needs no knowledge of this broker's keys. ``account_ts_ns`` is stamped
+        # Broker-neutral account block (generic ACCOUNT_OBSERVATION v2): the only record of this sample
+        # (log volume: the broker-shaped ``mt5_funds`` / ``mt5_open_positions`` copies are no longer written). ``account_ts_ns`` is stamped
         # by ``_emit_funds`` with the event clock; positions are added by ``_observe_account``.
         v2 = {"version": 2,
               "account": {"currency": account["currency"], "equity": str(equity), "available_margin": str(free),
@@ -133,13 +132,13 @@ class MT5ExecutionClient(ExecutionClient):
                 profit = None
             if profit is not None:
                 v2["account"]["unrealized_pnl"] = str(profit)
-        return balance, {"mt5_funds": mt5, "observation_v2": v2}
+        return balance, {"account_facts": v2}
 
     def _emit_funds(self, account, *, source_ns=None):
         balance, raw = account
         if source_ns is None:
             source_ns = self.clock.timestamp_ns()
-        raw["observation_v2"]["account_ts_ns"] = source_ns
+        raw["account_facts"]["account_ts_ns"] = source_ns
         self.generate_account_state([balance], [], True, source_ns, raw)
 
     async def _query_account(self, command):
@@ -202,8 +201,7 @@ class MT5ExecutionClient(ExecutionClient):
         except (MT5GatewayError, TimeoutError, KeyError, TypeError, ValueError):
             proof = None
         if proof is not None:
-            funds[1]["mt5_open_positions"] = proof
-            funds[1]["observation_v2"].update(self._positions_v2(gateway, proof))
+            funds[1]["account_facts"].update(self._positions_v2(gateway, proof))
         if not self._account_observation_needed:
             self._emit_funds(funds, source_ns=observed_ns)
 
@@ -494,6 +492,12 @@ class MT5ExecutionClient(ExecutionClient):
                 venue_order, self.account_id, UUID4(), outcome.accepted_ns,
                 self.clock.timestamp_ns(), True,
             ))
+        elif not placed:
+            # Nautilus requires the venue acceptance before any fill: an order the gateway never announced as
+            # placed (an immediate market fill) is accepted here, at the broker's own order-setup time.
+            self.generate_order_accepted(
+                order, venue_order,
+                outcome.accepted_ns if outcome.accepted_ns is not None else self.clock.timestamp_ns())
         instrument = self.transport._contracts[symbol].instrument
         for fill in outcome.fills:
             qty = m.Quantity.from_str(format(fill.quantity, f".{instrument.size_precision}f"))
@@ -511,6 +515,8 @@ class MT5ExecutionClient(ExecutionClient):
 
 class MT5ExecutionClientFactory(ExecutionClientFactory):
     _tradelearn_order_groups = False
+    # Needs account polling: it publishes one AccountState at connect but not on its own afterwards.
+    _tradelearn_account_poll = True
 
     def __init__(self, options, *, qualification_only=False, on_stream_loss=None):
         if not isinstance(options, (MT5ExecutionConfig, MT5ReadOnlyExecutionConfig)):
