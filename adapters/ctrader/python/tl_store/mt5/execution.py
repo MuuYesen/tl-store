@@ -647,7 +647,10 @@ class MT5MarketExecution:
         orders = await self.gateway.request("history_orders", scope)
         deals = await self.gateway.request("deals", scope)
         if not orders or not deals:
-            raise error
+            # No evidence is not contradicting evidence: the terminal has not loaded
+            # this position's history. Refuse to start, but say so distinctly so
+            # the gateway/ops can heal it instead of treating it as a foreign position.
+            raise MT5GatewayError("HISTORY_UNAVAILABLE", "MT5 trade history for the open position is not loaded")
         bound = set()
         for row in orders:
             client = self.report_client_order_id(row)

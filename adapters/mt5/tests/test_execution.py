@@ -471,3 +471,33 @@ def test_recovery_requires_bound_unchanged_owned_inventory(tmp_path):
         assert sum(op == "send" for op, _ in calls) == 1
 
     run_case(tmp_path, scenario, replies=replies)
+
+
+def test_empty_terminal_history_for_open_position_is_history_unavailable_not_unproven(tmp_path):
+    from dataclasses import replace
+    replies = {"orders": []}
+    pos = dict(identifier=999, ticket=999, type=0, symbol="BTCUSD", magic=123,
+               volume="0.02", time_update_msc=1001)
+
+    async def scenario(config, calls):
+        async with MT5MarketExecution(config) as session:
+            await session.submit("BTCUSD", "BUY", Decimal("0.02"), "IOC", "C01")
+        replies["positions"] = [pos]
+        recovery = replace(config, recover_owned_position=True)
+        for empty in ("history_orders", "deals"):
+            replies.pop("history_orders", None)
+            replies.pop("deals", None)
+            replies[empty] = []
+            with pytest.raises(MT5GatewayError) as caught:
+                async with MT5MarketExecution(recovery):
+                    pytest.fail("history missing must never admit the position")
+            assert caught.value.code == "HISTORY_UNAVAILABLE"
+        # contradicting history is still the strict, unchanged verdict
+        replies.pop("deals", None)
+        replies["history_orders"] = [dict(ORDER, ticket=555)]
+        with pytest.raises(MT5GatewayError) as caught:
+            async with MT5MarketExecution(recovery):
+                pytest.fail("unbound history")
+        assert caught.value.code == "UNPROVEN_POSITION"
+
+    run_case(tmp_path, scenario, replies=replies)
