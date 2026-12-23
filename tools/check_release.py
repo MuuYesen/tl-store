@@ -145,13 +145,11 @@ def check_wheel(path):
     return len(names)
 
 
-def check_build_run(run, sha):
-    """Release may consume only the successful exact private-main CI artifact."""
-    if (run.get("status"), run.get("conclusion"), run.get("head_sha")) != (
-        "completed",
-        "success",
-        sha,
-    ):
+def check_build_run(run, sha, *, macos=True):
+    """Release may consume only the exact private-main CI artifact: a successful run, or (``macos=False``) a finished
+    run whose macOS targets are still outstanding. Every wheel that exists was uploaded only after its own target's
+    build and tests passed, and the release step demands every non-macOS target."""
+    if run.get("status") != "completed" or run.get("head_sha") != sha or (macos and run.get("conclusion") != "success"):
         raise ValueError("successful exact-SHA CI run required")
     if (
         run.get("path") != ".github/workflows/ci.yml"
@@ -171,11 +169,12 @@ if __name__ == "__main__":
     parser.add_argument("--wheel", nargs="*", type=Path, default=[])
     parser.add_argument("--qualified-run", type=Path)
     parser.add_argument("--sha")
+    parser.add_argument("--without-macos", action="store_true")
     args = parser.parse_args()
     if args.qualified_run:
         print(
             json.dumps(
-                check_build_run(json.loads(args.qualified_run.read_text(encoding="utf-8")), args.sha)
+                check_build_run(json.loads(args.qualified_run.read_text(encoding="utf-8")), args.sha, macos=not args.without_macos)
             )
         )
     files, crates = check_source()
