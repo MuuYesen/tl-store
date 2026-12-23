@@ -4,7 +4,7 @@ from tl_store.ctrader.execution import project_funds
 
 
 class OfficialFunds(unittest.TestCase):
-    def test_rounds_total_locked_then_derives_free_and_preserves_exact_audit(self):
+    def test_rounds_total_locked_then_derives_free(self):
         for equity, margin, total, locked, free in [
             ("100.015", "10.005", "100.02", "10.00", "90.02"),
             ("100.005", "0.005", "100.00", "0.00", "100.00"),
@@ -24,14 +24,13 @@ class OfficialFunds(unittest.TestCase):
                         "free_margin": str(Decimal(equity) - Decimal(margin)),
                     },
                 }
-                balance, audit = project_funds(funds)
+                balance = project_funds(funds)
                 self.assertEqual(balance.total.as_decimal(), Decimal(total))
                 self.assertEqual(balance.locked.as_decimal(), Decimal(locked))
                 self.assertEqual(balance.free.as_decimal(), Decimal(free))
                 self.assertEqual(
                     balance.total.raw, balance.locked.raw + balance.free.raw
                 )
-                self.assertEqual(audit["raw"], funds["raw"])
 
     def test_bad_exact_funds_reject_before_framework_projection(self):
         with self.assertRaises(ValueError):
