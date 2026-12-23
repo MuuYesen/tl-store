@@ -23,8 +23,8 @@ ENTRY_POINTS = {
 }
 DESCRIPTOR_GROUP = "tradelearn.adapter_descriptors"
 DESCRIPTOR_POINTS = {
-    "ctrader": "tl_store.ctrader.descriptor:DESCRIPTOR",
-    "mt5": "tl_store.mt5.descriptor:DESCRIPTOR",
+    "ctrader": "tl_store/descriptors/ctrader.json",
+    "mt5": "tl_store/descriptors/mt5.json",
 }
 ALL_GROUPS = {ENTRY_POINT_GROUP: ENTRY_POINTS, DESCRIPTOR_GROUP: DESCRIPTOR_POINTS}
 FORBIDDEN = (".local-backups/", "/Users/", "交易系统/", "monitor_core")

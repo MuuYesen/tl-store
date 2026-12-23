@@ -1,0 +1,124 @@
+{
+  "account_identity": {
+    "account_id_template": "MT5-{login}",
+    "fields": [
+      {
+        "name": "login",
+        "type": "int"
+      },
+      {
+        "name": "server",
+        "type": "str"
+      },
+      {
+        "name": "environment",
+        "type": "enum",
+        "values": [
+          "demo",
+          "live"
+        ]
+      }
+    ],
+    "identity_template": "MT5:{environment}:{server}:{login}"
+  },
+  "account_updates": "poll",
+  "bar_price": "BID",
+  "calendar": {
+    "id": null,
+    "type": "24x7"
+  },
+  "collector": {
+    "account_ipc": "tcp",
+    "market_ipc": "tcp",
+    "roles": [
+      "strategy",
+      "collector",
+      "gateway"
+    ]
+  },
+  "credential_schema": [
+    {
+      "delivery": "file",
+      "doc": "execution port token; a private file path (e.g. /run/secrets/...), never the value",
+      "file_key": "execution_token_file",
+      "key": "execution_token",
+      "required": true,
+      "secret": true,
+      "session": "trading"
+    },
+    {
+      "delivery": "file",
+      "doc": "collector/read-only port token; a different role, using the wrong one is ROLE_MISMATCH",
+      "file_key": "token_file",
+      "key": "collector_token",
+      "required": true,
+      "secret": true,
+      "session": "readonly"
+    }
+  ],
+  "derivatives_risk": {
+    "isolated_margin": false,
+    "leverage": false,
+    "liquidation_price": false
+  },
+  "distribution": {
+    "kind": "tl_store",
+    "package": "tl-store"
+  },
+  "fee_liquidity_split": false,
+  "fill_position_inference": "standard_events",
+  "flat_check": {
+    "kind": "positions_zero"
+  },
+  "funds_shape": {
+    "cash_balance": true,
+    "margin_account": true,
+    "unrealized_pnl": false
+  },
+  "has_deal_history": true,
+  "infra": {
+    "terminal_build_label": "org.leafquant.mt5-terminal-build"
+  },
+  "margin_breakdown": {
+    "initial": false,
+    "maintenance": false,
+    "order": false,
+    "position": false
+  },
+  "name": "mt5",
+  "native_timing_log": false,
+  "position_valuation": {
+    "mark_price": true,
+    "notional": false,
+    "unrealized_pnl": false
+  },
+  "preserved_history": {
+    "mode": "none",
+    "provenance": null,
+    "timezone": null,
+    "valuation_profile": null
+  },
+  "quantity_unit": {
+    "kind": "lots",
+    "note": "gateway volume in lots; Nautilus quantity = lots x contract size"
+  },
+  "review_capabilities": {
+    "detail_views": true,
+    "equity_returns": false,
+    "fill_realized": true,
+    "own_business_days": "always"
+  },
+  "run_state_policy": {
+    "calendar": null,
+    "close_grace_s": 0,
+    "mode": "always",
+    "open_grace_s": 0,
+    "timeout_s": 300
+  },
+  "schema_version": 1,
+  "source": "MT5",
+  "valuation_policy": {
+    "method": "open_price"
+  },
+  "venue": "MT5"
+}

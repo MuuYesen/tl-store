@@ -1,9 +1,17 @@
 """The adapter descriptors are valid, reachable through the entry-point group, and the observation registry reads them."""
+import json
+from importlib import resources
+
 import pytest
 
 from tl_store import observation_adapters as registry
-from tl_store.ctrader.descriptor import DESCRIPTOR as CTRADER
-from tl_store.mt5.descriptor import DESCRIPTOR as MT5
+
+
+def _load(name):
+    return json.loads(resources.files("tl_store").joinpath("descriptors", f"{name}.json").read_text(encoding="utf-8"))
+
+
+CTRADER, MT5 = _load("ctrader"), _load("mt5")
 
 
 @pytest.mark.parametrize("descriptor", [MT5, CTRADER], ids=["mt5", "ctrader"])
