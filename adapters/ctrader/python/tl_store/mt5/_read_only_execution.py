@@ -13,7 +13,7 @@ from nautilus_trader.live.clients import ExecutionClient
 
 from tl_store.observation_metadata import ObservationMetadata
 
-from ._account_observations import AccountObservations, read_history_mode
+from ._account_observations import AccountObservations
 from .gateway import GatewayProfile, MT5Gateway, MT5GatewayError, private_endpoint
 from .market_data import MT5Contract
 from .reconciliation import ORDER_STATES, POSITION_SIDES, SIDES
@@ -33,7 +33,7 @@ class MT5ReadOnlyExecutionConfig:
     token: str = field(repr=False)
     currency: str
     asset_class: m.AssetClass
-    history_mode_path: Path | None = None
+    history_mode: str = "off"  # "off" | "incremental"：启动参数，改它需重启
     timeout: float = 3
 
     def __post_init__(self):
@@ -42,11 +42,8 @@ class MT5ReadOnlyExecutionConfig:
             raise ValueError("Require the qualified MT5 demo account and one symbol")
         if not isinstance(self.currency, str) or not re.fullmatch("[A-Z]{3}", self.currency):
             raise ValueError("Require the registered MT5 account currency")
-        if self.history_mode_path is not None and (
-            not isinstance(self.history_mode_path, Path) or not self.history_mode_path.is_absolute()
-            or ".." in self.history_mode_path.parts
-        ):
-            raise ValueError("Require a protected absolute history-mode path")
+        if self.history_mode not in ("off", "incremental"):
+            raise ValueError("Require history_mode off or incremental")
         if not 0 < self.timeout <= 10:
             raise ValueError("Require the MT5 read-only request budget")
         MT5Gateway(self.profile, self.token, readonly=True, timeout=self.timeout)
@@ -73,10 +70,7 @@ def _matches(report, command):
 class MT5ReadOnlyExecutionClient(ExecutionClient):
     def __init__(self, *, options, **kwargs):
         super().__init__(**kwargs)
-        mode_path = options.history_mode_path
-        self._observations = AccountObservations(
-            options, history_mode=(lambda: read_history_mode(mode_path)) if mode_path else (lambda: "off"),
-        )
+        self._observations = AccountObservations(options, history_mode=options.history_mode)
         self._options = options
         self._lock = asyncio.Lock()
         self._active = False

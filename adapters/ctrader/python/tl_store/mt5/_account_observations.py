@@ -2,9 +2,7 @@
 
 import asyncio
 from decimal import Decimal, InvalidOperation
-import os
 import re
-import stat
 import time
 
 from .broker_calendar import clock_candidates, offset_at_utc
@@ -77,25 +75,9 @@ def utc_milliseconds(wall_ms):
     return wall_ms - candidates[0][1] * 1000 if len(candidates) == 1 else None
 
 
-def read_history_mode(path):
-    """The operator's history switch: only the exact text ``incremental`` in a private regular file turns it on.
-
-    A missing, unreadable, foreign, oversized or any other content means ``off``; the file is read on every
-    snapshot, so changing it needs neither an image nor a restart.
-    """
-    try:
-        meta = os.lstat(path)
-        if not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.getuid() or meta.st_size > 32 or meta.st_mode & 0o022:
-            return "off"
-        with open(path, "rb") as handle:
-            return "incremental" if handle.read(33).strip() == b"incremental" else "off"
-    except OSError:
-        return "off"
-
-
 class AccountObservations:
     def __init__(self, options, *, max_positions=2048, timeout=15, monotonic=time.monotonic, wall=time.time,
-                 history_mode=lambda: "off"):
+                 history_mode="off"):
         if not options.profile.demo or len(options.profile.symbols) != 1:
             raise ValueError("An exact single-symbol MT5 Demo account scope is required")
         if type(max_positions) is not int or not 1 <= max_positions <= 2048 or not 0 < timeout <= 15:
@@ -103,7 +85,7 @@ class AccountObservations:
         self.options = options
         self.symbol, = options.profile.symbols
         self.max_positions = max_positions
-        self._monotonic, self._wall, self._mode = monotonic, wall, history_mode
+        self._monotonic, self._wall, self._mode = monotonic, wall, history_mode  # "off" | "incremental"，适配器启动参数
         self._active_mode = "off"
         self._rows = {"history_orders": {}, "deals": {}}   # ticket -> raw row, newest windows first filled
         self._reached = self._read_to = None                # UTC seconds: oldest fully read / end of the last read
@@ -141,7 +123,7 @@ class AccountObservations:
                 except MT5GatewayError:
                     errors["orders"] = SECTION_ERRORS["orders"]
                 end = int(self._wall())
-                mode = self._mode()
+                mode = self._mode
                 if mode != self._active_mode:
                     self._reset_history()  # switching starts from nothing: no stale cache, a fresh first cycle
                     self._active_mode = mode
