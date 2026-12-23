@@ -37,18 +37,17 @@ class ObservationAdapter:
         }
 
 
-def _mt5(*, endpoint, login, server, demo, currency, symbols, token, history_mode_path=None, asset_class="CRYPTOCURRENCY"):
+def _mt5(*, endpoint, login, server, demo, currency, symbols, token, history_mode="off", asset_class="CRYPTOCURRENCY"):
     from .mt5.gateway import GatewayProfile
     from .mt5.market_data import MT5DataClientFactory, MT5DataConfig
     from .mt5.native_execution import MT5ExecutionClientFactory, MT5ReadOnlyExecutionConfig
 
     profile = GatewayProfile(endpoint, login, server, demo, tuple(symbols))
     product = getattr(AssetClass, asset_class)
-    path = None if history_mode_path is None else Path(history_mode_path)
     market = MT5DataClientFactory(
         MT5DataConfig(profile, token), product, collector_mode=True, expected_currency=currency,
     )
-    execution = MT5ExecutionClientFactory(MT5ReadOnlyExecutionConfig(profile, token, currency, product, path))
+    execution = MT5ExecutionClientFactory(MT5ReadOnlyExecutionConfig(profile, token, currency, product, history_mode))
     environment = "demo" if demo else "live"
     return ObservationAdapter(
         "MT5", f"MT5-{login}", market, execution, "BID", "lots",

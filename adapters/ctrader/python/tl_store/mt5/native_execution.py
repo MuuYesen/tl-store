@@ -353,8 +353,10 @@ class MT5ExecutionClient(ExecutionClient):
     def _publish_outcome(self, order, symbol, outcome, *, placed):
         if outcome.status == "REJECTED":
             stamp = outcome.time_ns if outcome.time_ns is not None else self.clock.timestamp_ns()
-            self.generate_order_rejected(order, f"MT5 rejected the order ({outcome.retcode or 'history'})",
-                                         stamp, False)
+            reason = f"MT5 rejected the order ({outcome.retcode or 'history'})"
+            if str(outcome.retcode) == "10018":  # TRADE_RETCODE_MARKET_CLOSED：归一化原因类，读者只认 MARKET_CLOSED
+                reason = f"MARKET_CLOSED: {reason}"
+            self.generate_order_rejected(order, reason, stamp, False)
             return
         venue_order = m.VenueOrderId(str(outcome.order_id))
         if not placed and outcome.status == "EXPIRED" and not outcome.fills:
