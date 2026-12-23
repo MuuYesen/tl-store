@@ -21,6 +21,10 @@ test = ["pytest>=9,<10", "websockets>=15,<16"]
 ctrader = "tl_store.ctrader:build_adapter"
 mt5 = "tl_store.mt5:build_adapter"
 
+[project.entry-points."tradelearn.adapter_descriptors"]
+ctrader = "tl_store.ctrader.descriptor:DESCRIPTOR"
+mt5 = "tl_store.mt5.descriptor:DESCRIPTOR"
+
 [project.urls]
 Repository = "https://github.com/MuuYesen/TL-Store"
 
