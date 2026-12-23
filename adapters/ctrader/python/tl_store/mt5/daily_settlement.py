@@ -9,6 +9,8 @@ classified is ``unclassified``, never dropped and never guessed as a deposit or 
 """
 from decimal import Decimal
 
+from .gateway import MT5GatewayError
+
 PAGE_SECONDS = 86400
 
 # MT5 ENUM_DEAL_TYPE. The classes follow the strategy runtime's existing account-flow rules
@@ -68,16 +70,29 @@ def trading_deals(deals):
     return sorted(unique.values(), key=lambda d: (d["time_msc"], d["ticket"]))
 
 
+async def _page(gateway, start_s, end_s):
+    """One ``deals`` page of ``[start_s, end_s)``; a page the gateway refuses as too large (a 1 s strategy trades
+    thousands of times a day) is halved until it fits. A single second that is still too large is an error."""
+    try:
+        page = await gateway.request("deals", {"start": start_s, "end": end_s})
+    except MT5GatewayError as error:
+        if error.code != "RESPONSE_TOO_LARGE" or end_s - start_s <= 1:
+            raise
+        middle = start_s + (end_s - start_s) // 2
+        return await _page(gateway, start_s, middle) + await _page(gateway, middle, end_s)
+    if not isinstance(page, list):
+        raise ValueError("MT5 deals page is not a list")
+    return page
+
+
 async def fetch_window(gateway, start_s, end_s):
-    """Raw deals of ``[start_s, end_s)`` via consecutive one-day ``deals`` pages. Raises on any page failure
-    (the caller then marks the record incomplete instead of writing partial flows)."""
+    """Raw deals of ``[start_s, end_s)`` via consecutive one-day ``deals`` pages (halved when the gateway answers
+    ``RESPONSE_TOO_LARGE``). Raises on any other page failure (the caller then marks the record incomplete instead of
+    writing partial flows)."""
     rows, cursor = [], int(start_s)
     while cursor < end_s:
         page_end = min(cursor + PAGE_SECONDS, int(end_s))
-        page = await gateway.request("deals", {"start": cursor, "end": page_end})
-        if not isinstance(page, list):
-            raise ValueError("MT5 deals page is not a list")
-        rows.extend(page)
+        rows.extend(await _page(gateway, cursor, page_end))
         cursor = page_end
     return rows
 

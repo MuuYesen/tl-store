@@ -67,3 +67,38 @@ def test_failed_page_raises_so_the_caller_reports_not_obtained():
     gw = Gateway({0: [deal(9, 2, 50)]}, fail_at=2)
     with pytest.raises(RuntimeError):
         asyncio.run(ds.window_flows(gw.request, window(2), ccy="USD"))
+
+
+def test_a_page_the_gateway_calls_too_large_is_halved_until_it_fits():
+    from tl_store.mt5.gateway import MT5GatewayError
+
+    class Busy:
+        """Refuses any page longer than 3 hours; rows are the deals whose time falls in the asked range."""
+        def __init__(self):
+            self.calls = []
+
+        async def request(self, op, params):
+            self.calls.append((params["start"], params["end"]))
+            if params["end"] - params["start"] > 3 * 3600:
+                raise MT5GatewayError("RESPONSE_TOO_LARGE", "too many deals")
+            return [deal(t, 12, 1, t * 1000) for t in range(params["start"], params["end"], 1800)]
+
+    gw = Busy()
+    rows = asyncio.run(ds.fetch_window(gw, 0, 86400))
+    assert sorted(r["ticket"] for r in rows) == list(range(0, 86400, 1800))  # every deal once, none lost or doubled
+    assert all(end - start <= 3 * 3600 for start, end in gw.calls[1:] if end - start <= 3 * 3600) and len(gw.calls) > 8
+
+
+def test_other_gateway_errors_and_an_unsplittable_second_still_raise():
+    from tl_store.mt5.gateway import MT5GatewayError
+
+    class Down:
+        def __init__(self, code):
+            self.code = code
+
+        async def request(self, op, params):
+            raise MT5GatewayError(self.code, "x")
+
+    for code in ("UNAVAILABLE", "RESPONSE_TOO_LARGE"):
+        with pytest.raises(MT5GatewayError):
+            asyncio.run(ds.fetch_window(Down(code), 0, 4))
