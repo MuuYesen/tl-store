@@ -30,8 +30,6 @@ class CTraderDataClientFactory(DataClientFactory):
 class CTraderExecutionClientFactory(ExecutionClientFactory):
     # Current protocol admission is Market IOC / typed close; no partial bracket send.
     _tradelearn_order_groups = False
-    # Needs account polling: it publishes one AccountState at connect but not on its own afterwards.
-    _tradelearn_account_poll = True
 
     def __init__(self, options, session=None):
         self.options = options

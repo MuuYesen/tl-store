@@ -2,7 +2,8 @@
 adapter is for everything above it. Schema: TradeLearn ``leafquant_monitor/adapters/descriptor.schema.json``; exposed
 through the ``tradelearn.adapter_descriptors`` entry-point group."""
 
-DESCRIPTOR = {'account_identity': {'account_id_template': 'CTRADER-{login}',
+DESCRIPTOR = {'account_updates': 'poll',
+ 'account_identity': {'account_id_template': 'CTRADER-{login}',
                       'fields': [{'name': 'login', 'type': 'int'},
                                  {'name': 'native_account_id', 'type': 'int'},
                                  {'name': 'environment', 'type': 'enum', 'values': ['demo', 'live']}],
