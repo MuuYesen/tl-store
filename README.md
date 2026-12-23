@@ -87,25 +87,6 @@ python -m pytest -q adapters/mt5/tests
 ```
 
 <a id="build-and-test"></a>
-<a id="daily-settlement"></a>
-## 券商日结能力（`daily_settlement`）
-
-适配器可选暴露同名能力，供 TradeLearn 在每日收盘采样时取当日官方记录并写 `broker_daily`。协议与类型见 [`tl_store/settlement.py`](adapters/ctrader/python/tl_store/settlement.py)；TradeLearn 只依赖协议，按「执行客户端是否有 `daily_settlement`」检测：有就调用，没有就不写、不报错，不按券商名分支。
-
-```python
-async def daily_settlement(self, window: SettlementWindow) -> DailySettlement
-```
-
-- `SettlementWindow(from_ns, to_ns)`：UTC 纳秒 `[from, to)`，至多 31 天，非法抛 `ValueError`。
-- `DailySettlement` 各部分相互独立：
-  - `fills: tuple[FillReport] | None`，窗口内官方成交（手续费在 `commission`）。
-  - `positions: tuple[PositionStatusReport] | None`，采样时刻的未平仓持仓（空元组 = 空仓）。
-  - `account: AccountState | None`，采样时刻的账户。
-  - `flows: tuple[dict] | None`，非交易资金流水（Nautilus 无标准对象）：`{"id","at_ns","kind","amount","ccy","native_type"}`，`kind` ∈ `deposit|withdrawal|interest|swap|fee|dividend|tax|correction|bonus|unclassified`，`amount` 为十进制字符串（入金正、出金负）；无法分类写 `unclassified`，不得丢弃或猜成出入金。
-- `complete`（只读属性）= `{fills, positions, flows}`，某部分为 `None` 即该项 `False`；TradeLearn 原样写入 `broker_daily.p.complete`，读方视为未知，不补零。
-- 失败与超时：**不抛异常**（取消除外）。对应部分为 `None`，`error` 写首个失败原因；收盘采样不因此阻塞。
-- 当前实现：MT5（`MT5ExecutionClient.daily_settlement`，成交与持仓取官方对账报告，流水取 `history_deals_get` 的非买卖成交）。cTrader、IBKR 后续实现同名能力；未实现者不暴露该方法。
-
 ## 构建与测试
 
 使用 Rust **1.97.0**、CPython 3.13/3.14、maturin **1.13.1**；发行元数据以根目录 `pyproject.toml` 为准。
