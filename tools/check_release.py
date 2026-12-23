@@ -21,12 +21,18 @@ ENTRY_POINTS = {
     "ctrader": "tl_store.ctrader:build_adapter",
     "mt5": "tl_store.mt5:build_adapter",
 }
+DESCRIPTOR_GROUP = "tradelearn.adapter_descriptors"
+DESCRIPTOR_POINTS = {
+    "ctrader": "tl_store.ctrader.descriptor:DESCRIPTOR",
+    "mt5": "tl_store.mt5.descriptor:DESCRIPTOR",
+}
+ALL_GROUPS = {ENTRY_POINT_GROUP: ENTRY_POINTS, DESCRIPTOR_GROUP: DESCRIPTOR_POINTS}
 FORBIDDEN = (".local-backups/", "/Users/", "交易系统/", "monitor_core")
 
 
 def check_source():
     project = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
-    if project.get("entry-points", {}).get(ENTRY_POINT_GROUP) != ENTRY_POINTS:
+    if project.get("entry-points") != ALL_GROUPS:
         raise ValueError("Store adapter discovery manifest differs")
     if len(component_source(ROOT)) != SOURCE_FILE_COUNT:
         raise ValueError("recipient component source closure differs")
@@ -69,7 +75,9 @@ def check_native_privacy(body):
 def check_entry_points(body):
     parser = ConfigParser(interpolation=None)
     parser.read_string(body)
-    if parser.sections() != [ENTRY_POINT_GROUP] or dict(parser[ENTRY_POINT_GROUP]) != ENTRY_POINTS:
+    if sorted(parser.sections()) != sorted(ALL_GROUPS) or any(
+        dict(parser[group]) != points for group, points in ALL_GROUPS.items()
+    ):
         raise ValueError("wheel Store adapter discovery differs")
 
 
