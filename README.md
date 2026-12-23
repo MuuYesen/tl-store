@@ -98,13 +98,13 @@ async def daily_settlement(self, window: SettlementWindow) -> DailySettlement
 
 - `SettlementWindow(from_ns, to_ns)`：UTC 纳秒 `[from, to)`，至多 31 天，非法抛 `ValueError`。
 - `DailySettlement` 各部分相互独立：
-  - `fills: tuple[FillReport] | None`，窗口内官方成交（手续费在 `commission`）。
+  - `fills: tuple[FillReport] | dict | None`，窗口内官方成交：要么 `FillReport` 元组（TradeLearn 自行汇总），要么券商记录比 `FillReport` 更全时适配器给出现成的**日汇总** `dict`（`tl_store.settlement.summarize_fills`：`count` 与 `total`，有开/平信息时再分 `open`/`close`/`other`，每组含 `quantity`、`notional` 及券商自带的 `commission`/`fee`/`swap`/`profit`；某分项并非每笔都有就不写，绝不写部分和）。MT5 由原始成交汇总（一天数千笔的高频策略也只写合计；网关把一页判为过大时自动二分）。
   - `positions: tuple[PositionStatusReport] | None`，采样时刻的未平仓持仓（空元组 = 空仓）。
   - `account: AccountState | None`，采样时刻的账户。
   - `flows: tuple[dict] | None`，非交易资金流水（Nautilus 无标准对象）：`{"id","at_ns","kind","amount","ccy","native_type"}`，`kind` ∈ `deposit|withdrawal|interest|swap|fee|dividend|tax|correction|bonus|unclassified`，`amount` 为十进制字符串（入金正、出金负）；无法分类写 `unclassified`，不得丢弃或猜成出入金。
 - `complete`（只读属性）= `{fills, positions, flows}`，某部分为 `None` 即该项 `False`；TradeLearn 原样写入 `broker_daily.p.complete`，读方视为未知，不补零。
 - 失败与超时：**不抛异常**（取消除外）。对应部分为 `None`，`error` 写首个失败原因；收盘采样不因此阻塞。
-- 当前实现：MT5（`MT5ExecutionClient.daily_settlement`，成交与持仓取官方对账报告，流水取 `history_deals_get` 的非买卖成交）。cTrader、IBKR 后续实现同名能力；未实现者不暴露该方法。
+- 当前实现：MT5（`MT5ExecutionClient.daily_settlement`，成交汇总与流水取自同一次 `deals` 取数——每笔只取一次，成交汇总含开/平拆分与券商自带 profit/swap/fee，持仓取当前未平仓，不走整段对账快照）。cTrader、IBKR 后续实现同名能力；未实现者不暴露该方法。
 
 ## 构建与测试
 

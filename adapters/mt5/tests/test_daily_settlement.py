@@ -102,3 +102,71 @@ def test_other_gateway_errors_and_an_unsplittable_second_still_raise():
     for code in ("UNAVAILABLE", "RESPONSE_TOO_LARGE"):
         with pytest.raises(MT5GatewayError):
             asyncio.run(ds.fetch_window(Down(code), 0, 4))
+
+
+def trade_deal(ticket, entry, volume, price, *, profit=0, commission=0, swap=0, fee=0, symbol="BTCUSD"):
+    return {"ticket": ticket, "type": 0 if entry == 0 else 1, "entry": entry, "volume": volume, "price": price,
+            "profit": profit, "commission": commission, "swap": swap, "fee": fee, "symbol": symbol,
+            "time_msc": 1_000 + ticket}
+
+
+def test_deal_summary_splits_open_close_and_keeps_the_brokers_own_profit_swap_fee():
+    deals = [trade_deal(1, 0, "0.01", "100", commission=-0.1), trade_deal(2, 1, "0.01", "101", profit=1, swap=-0.2),
+             trade_deal(3, 1, "0.02", "102", profit=-3, fee=-0.5), trade_deal(4, 2, "0.01", "100")]
+    out = ds.summarize_deals(deals, lambda symbol, lots: Decimal(str(lots)) * 100)  # contract size 100
+    assert out["count"] == 4
+    assert out["open"] == {"count": 1, "quantity": "1.00", "notional": "100.00", "commission": "-0.1", "fee": "0",
+                           "swap": "0", "profit": "0"}
+    assert out["close"]["count"] == 2 and out["close"]["quantity"] == "3.00" and out["close"]["profit"] == "-2"
+    assert out["close"]["swap"] == "-0.2" and out["close"]["fee"] == "-0.5"
+    assert out["other"]["count"] == 1  # an in/out (reversal) deal is neither an open nor a close
+    assert out["total"]["quantity"] == "5.00" and out["total"]["notional"] == "505.00"
+
+
+def test_a_field_the_source_does_not_have_is_not_written_and_a_flat_day_is_just_zero():
+    from tl_store.settlement import summarize_fills
+    from decimal import Decimal as D
+    rows = [{"quantity": D(1), "notional": D(10), "commission": D(-1)}, {"quantity": D(2), "notional": D(30)}]
+    out = summarize_fills(rows)
+    assert out == {"count": 2, "total": {"quantity": "3", "notional": "40"}}  # one row lacks commission: no partial sum
+    assert summarize_fills([]) == {"count": 0, "total": {}}
+
+
+def test_the_same_ticket_with_other_content_is_an_error_and_an_exact_repeat_collapses():
+    twice = trade_deal(1, 0, "0.01", "100")
+    assert ds.summarize_deals([twice, dict(twice)], lambda s, v: Decimal(str(v)))["count"] == 1
+    with pytest.raises(ValueError, match="repeated with different content"):
+        ds.summarize_deals([twice, trade_deal(1, 0, "0.02", "100")], lambda s, v: Decimal(str(v)))
+
+
+def test_mt5_daily_settlement_fetches_deals_once_and_feeds_summary_and_flows():
+    import asyncio as aio
+    from types import SimpleNamespace
+
+    from tl_store.mt5.native_execution import MT5ExecutionClient as Client
+
+    class Transport:
+        def __init__(self):
+            self._lock, self.requests = aio.Lock(), []
+            self.gateway = SimpleNamespace(request=self.request)
+
+        async def request(self, op, params=None):
+            self.requests.append(op)
+            if op == "deals":
+                return [trade_deal(1, 0, "0.01", "100"), deal(9, 2, 50, 5)]
+            raise RuntimeError("account unavailable")  # the account part fails: the others must still come back
+
+    class Reconciler:
+        units_of = staticmethod(lambda symbol, lots: Decimal(str(lots)))
+
+        async def open_positions(self):
+            return ()
+
+    transport = Transport()
+    fake = SimpleNamespace(transport=transport, options=SimpleNamespace(timeout=5, currency="USD"),
+                           _reconciler=Reconciler())
+    result = asyncio.run(Client.daily_settlement(fake, window(1)))
+    assert transport.requests.count("deals") == 1  # one fetch for both the summary and the flows
+    assert result.fills["count"] == 1 and result.positions == () and [f["kind"] for f in result.flows] == ["deposit"]
+    assert result.account is None and result.complete == dict(fills=True, positions=True, flows=True)
+    assert "account" in result.error

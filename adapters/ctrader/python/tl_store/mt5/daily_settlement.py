@@ -66,8 +66,29 @@ def trading_deals(deals):
     unique = {}
     for deal in deals:
         if deal.get("type") in _TRADE_TYPES:
-            unique[int(deal["ticket"])] = deal
+            ticket = int(deal["ticket"])
+            if ticket in unique and unique[ticket] != deal:
+                raise ValueError("MT5 deal ticket repeated with different content")
+            unique[ticket] = deal
     return sorted(unique.values(), key=lambda d: (d["time_msc"], d["ticket"]))
+
+
+_ENTRY = {0: "open", 1: "close", 3: "close"}  # ENUM_DEAL_ENTRY: IN, OUT, OUT_BY; INOUT (2) and unknown stay "other"
+
+
+def summarize_deals(deals, units_of):
+    """Day totals of the trading deals (``tl_store.settlement.summarize_fills``): quantity in units
+    (``units_of(symbol, lots)``), notional = units x price, and the broker's own commission/fee/swap/profit. Each deal is
+    counted once (page overlap collapses; the same ticket with other content is an error)."""
+    from ..settlement import summarize_fills
+
+    rows = []
+    for deal in trading_deals(deals):
+        units = _dec(units_of(deal["symbol"], deal["volume"]))
+        rows.append({"quantity": units, "notional": units * _dec(deal["price"]),
+                     "commission": _dec(deal["commission"]), "fee": _dec(deal["fee"]), "swap": _dec(deal["swap"]),
+                     "profit": _dec(deal["profit"]), "entry": _ENTRY.get(deal.get("entry"), "other")})
+    return summarize_fills(rows)
 
 
 async def _page(gateway, start_s, end_s):

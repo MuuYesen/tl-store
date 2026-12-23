@@ -182,6 +182,14 @@ class MT5Reconciler:
         if {key: value for key, value in amounts.items() if value} != actual:
             raise ValueError("MT5 history and current hedge inventory disagree")
 
+    def units_of(self, symbol, lots):
+        """Contract units of ``lots`` of ``symbol`` (the same conversion the fill reports use)."""
+        return self._units(self.contracts[symbol], number(lots)).as_decimal()
+
+    async def open_positions(self):
+        """The open positions at this instant only (no deal history): what the daily settlement samples."""
+        return tuple(self._positions(await self._rows("positions", {}), self.clock_ns()).values())
+
     async def snapshot(self, params):
         try:
             return await self._snapshot(params)

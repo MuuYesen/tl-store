@@ -7,7 +7,10 @@ depends only on this protocol, never on a broker name. The adapter returns offic
 
 Shapes (Nautilus objects, serialized by TradeLearn with ``to_dict``):
 
-* ``fills``: ``tuple[FillReport]`` -- the window's official fills (commission in ``commission``).
+* ``fills``: either ``tuple[FillReport]`` (the window's official fills, commission in ``commission``; TradeLearn
+  summarizes them) or a ready **summary** ``dict`` built with :func:`summarize_fills` when the broker's own records carry
+  what ``FillReport`` cannot (MT5: entry in/out, profit, swap, fee). The log never stores individual fills here: a
+  1-second strategy trades thousands of times a day and the day record is a total, not a copy of the fills.
 * ``positions``: ``tuple[PositionStatusReport]`` -- open positions at the sampling instant (an empty tuple is flat).
 * ``account``: ``AccountState`` at the sampling instant.
 * ``flows``: ``tuple[dict]`` -- non-trading cash movements, Nautilus has no standard object: each
@@ -15,7 +18,8 @@ Shapes (Nautilus objects, serialized by TradeLearn with ``to_dict``):
   string (deposit positive, withdrawal negative). Anything that cannot be classified is ``unclassified``.
 
 Each part is independent. ``None`` means "not obtained" (never an empty tuple standing in for unknown); the matching
-``complete`` flag is then ``False`` and ``error`` carries the reason of the first failure. Failure or timeout never
+``complete`` flag is then ``False`` (``complete`` says only that the part was fetched completely, not that every field
+exists: a summary simply omits a field the broker does not have) and ``error`` carries the reason of the first failure. Failure or timeout never
 raises out of ``daily_settlement`` (only cancellation propagates): the close sample must not be blocked.
 """
 from dataclasses import dataclass
@@ -83,7 +87,8 @@ async def collect(*, reports, flows, account):
 
     pair = await attempt("reports", reports)
     if pair is not None:
-        fills, positions = tuple(pair[0]), tuple(pair[1])
+        fills = pair[0] if isinstance(pair[0], dict) else tuple(pair[0])
+        positions = tuple(pair[1])
     state = await attempt("account", account)
     raw = await attempt("flows", flows)
     if raw is not None:
@@ -92,3 +97,33 @@ async def collect(*, reports, flows, account):
         except ValueError as error:
             errors.append(f"flows: {error}")
     return DailySettlement(fills, positions, state, items, "; ".join(errors) or None)
+
+
+_AMOUNTS = ("quantity", "notional", "commission", "fee", "swap", "profit")
+
+
+def summarize_fills(rows):
+    """Day totals of fills: ``{"count", "total": {...}, "open": {...}, "close": {...}, "other": {...}}``.
+
+    ``rows``: dicts with ``quantity`` and ``notional`` (Decimal, units x price x multiplier), optionally ``commission``,
+    ``fee``, ``swap``, ``profit`` (Decimal) and ``entry`` (``"open"``/``"close"``/``"other"``). A field is written only
+    if every row of the group has it (never a partial sum that looks complete); the open/close split only if every row
+    names its entry. Amounts are decimal strings.
+    """
+    rows = list(rows)
+    out = {"count": len(rows), "total": _totals(rows)}
+    if rows and all(row.get("entry") in ("open", "close", "other") for row in rows):
+        for entry in ("open", "close", "other"):
+            group = [row for row in rows if row["entry"] == entry]
+            if group:
+                out[entry] = {"count": len(group), **_totals(group)}
+    return out
+
+
+def _totals(rows):
+    from decimal import Decimal
+    totals = {}
+    for key in _AMOUNTS:
+        if rows and all(row.get(key) is not None for row in rows):
+            totals[key] = format(sum((Decimal(row[key]) for row in rows), Decimal(0)), "f")
+    return totals

@@ -293,20 +293,33 @@ class MT5ExecutionClient(ExecutionClient):
         return snapshot, start
 
     async def daily_settlement(self, window):
-        """``tl_store.settlement.DailySettlementSource``: official fills, open positions, account and non-trading
-        cash flows of ``window``. Read-only; any failed part is ``None`` with ``complete`` false (never raises)."""
+        """``tl_store.settlement.DailySettlementSource``: the window's fills as a day **summary** (count and totals,
+        split open/close, with the broker's own profit/swap/fee), open positions, account and non-trading cash flows.
+        Deals are fetched once (pages the gateway refuses as too large are halved) and feed both the summary and the
+        flows. Read-only; any failed part is ``None`` with ``complete`` false (never raises)."""
         from ..settlement import collect
-        from .daily_settlement import window_flows
+        from .daily_settlement import build_flows, fetch_window, summarize_deals
+
+        start_s = window.from_ns // 10**9
+        end_s = (window.to_ns + 10**9 - 1) // 10**9
+        fetched = {}
+
+        async def deals():
+            if "rows" not in fetched:
+                if self.transport is None:
+                    raise MT5GatewayError("DISCONNECTED", "MT5 settlement is not connected")
+                async with self.transport._lock, asyncio.timeout(self.options.timeout):
+                    fetched["rows"] = await fetch_window(self.transport.gateway, start_s, end_s)
+            return fetched["rows"]
 
         async def reports():
-            snapshot, _ = await self._snapshot(start=window.from_ns, end=window.to_ns)
-            return snapshot.fills, snapshot.positions
+            summary = summarize_deals(await deals(), self._reconciler.units_of)
+            async with self.transport._lock, asyncio.timeout(self.options.timeout):
+                positions = await self._reconciler.open_positions()
+            return summary, positions
 
         async def flows():
-            if self.transport is None:
-                raise MT5GatewayError("DISCONNECTED", "MT5 settlement is not connected")
-            async with self.transport._lock, asyncio.timeout(self.options.timeout):
-                return await window_flows(self.transport.gateway.request, window, ccy=self.options.currency)
+            return tuple(build_flows(await deals(), ccy=self.options.currency))
 
         async def account():
             if self.transport is None:
