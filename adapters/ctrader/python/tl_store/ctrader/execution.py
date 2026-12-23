@@ -33,19 +33,7 @@ def project_funds(funds):
     total = m.Money.from_decimal(equity, currency)
     locked = m.Money.from_decimal(used, currency)
     free = m.Money.from_raw(total.raw - locked.raw, currency)
-    audit = dict(funds)
-    audit.update(
-        currency_precision=currency.precision,
-        amount_encoding="decimal_deposit_currency_units",
-        projection="sdk_bankers_total_locked_free_difference",
-        locked_interpretation="broker_used_margin",
-        projected={
-            "total": str(total.as_decimal()),
-            "locked": str(locked.as_decimal()),
-            "free": str(free.as_decimal()),
-        },
-    )
-    return m.AccountBalance(total, locked, free), audit
+    return m.AccountBalance(total, locked, free)
 
 
 class CTraderExecutionClient(ExecutionClient):
@@ -281,7 +269,7 @@ class CTraderExecutionClient(ExecutionClient):
     async def _refresh_funds(self):
         observation = await self.transport.funds()
         funds = observation["funds"]
-        balance, info_funds = project_funds(funds)
+        balance = project_funds(funds)
         currency = balance.total.currency
         if (
             self.options.economics
@@ -290,33 +278,11 @@ class CTraderExecutionClient(ExecutionClient):
             raise ValueError(
                 "Deposit currency differs from verified commission currency"
             )
-        info = {
-            "ctrader_funds": info_funds,
-            "ctrader_raw_snapshot": observation.get("ctrader_raw_snapshot"),
-        }
+        # The standard AccountState only: equity/locked/free. Nothing adapter-private rides on ``info``.
+        self.generate_account_state([balance], [], True, integer(funds["observed_utc_ns"]))
         batch = observation.get("execution_batch")
         if batch:
-            e = self.options.economics
-            economics = (
-                {
-                    "commission_sign": e.commission_sign,
-                    "commission_currency": e.commission_currency,
-                    "evidence_reference": e.evidence_reference,
-                }
-                if e
-                else None
-            )
-            account = dict(self._account, deposit_currency=currency.code)
-            info["ctrader_executions"] = {
-                "schema_version": 1,
-                "account": account,
-                "economics": economics,
-                "events": batch["events"],
-            }
-        self.generate_account_state(
-            [balance], [], True, integer(funds["observed_utc_ns"]), info
-        )
-        if batch:
+            # The native ledger is released once the state is published; its evidence has no consumer any more.
             await self.transport.acknowledge_executions(integer(batch["through"]))
         reconcile = observation.get("raw", {}).get("reconcile_after")
         if reconcile is not None:

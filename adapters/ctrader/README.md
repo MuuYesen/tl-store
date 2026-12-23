@@ -112,7 +112,7 @@ a8还修正非完整观察簿的删除幂等性：已删除或本 epoch 从未�
 
 a8按官方 `ProtoOADepthQuote.size` 的 uint64 契约接受零数量。原生簿保留该 quote ID 直到显式删除，但零贡献不进入聚合档位，标准 `OrderBookDepth` / `OrderBookDeltas` 不输出零数量 ADD。零数量不等于 `deletedQuotes`，仍占用有界 ID 容量；负数、非整数、溢出以及非法价格/身份继续使当前 epoch 失效。合成反例已在正式 a7 复现；a8精确main CI八任务成功，Mac/Linux实际安装、标准输出与对应源离线重建已验。一条后续自然失败帧的脱敏分类已直接确认两个size为零；旧帧原值未保留，不追认旧帧。自然消费新a8仍须受控复验，不能由离线通过代替。来源：[官方模型](https://help.ctrader.com/open-api/model-messages/#protooadepthquote)、[深度事件](https://help.ctrader.com/open-api/messages/#protoodepthevent)。
 
-默认 cTrader broker 资金视图接入既有原生 AccountState 的合格 `ctrader_funds`，不要求策略注入 account_provider。`getcash()` 使用原始 free_margin（可用资金，非钱包余额），`getvalue()` 使用原始 equity，避免再叠加浮盈亏；身份、币种、epoch、来源窗口和陈旧度均校验。显式自定义 provider 仍保留；没有 NAV/份额事实时不虚构 fundvalue/fundshares。此为已发布代码与合成原生账户验收，尚未证明新版本自然账户运行。
+默认 cTrader broker 资金视图使用 Store 的标准原生账户投影（`account_provider='native'`：AccountState 的 `AccountBalance`，`getcash()` 为 free、`getvalue()` 为 total，与 MT5/IBKR 同一实现）；适配器不再把私有的 `ctrader_funds`/`ctrader_raw_snapshot`/`ctrader_executions` 放进 `AccountState.info`。显式自定义 provider 仍保留；没有 NAV/份额事实时不虚构 fundvalue/fundshares。
 
 正式a8源码为 `3ab943d905c5ee3d86f9ca7f30420807e0abf334`；[精确main CI](https://github.com/MuuYesen/tl-store/actions/runs/43484575520)、[OIDC发行](https://github.com/MuuYesen/tl-store/actions/runs/43485928250)与[公开PyPI](https://pypi.org/project/tl-store/0.2.1a8/)分层可查。Windows/ARM仍仅构建；本次Mac CP313改用官方标准macOS26 ARM镜像，最低目标版本仍为macOS11.0。485个必要组件源文件、233个锁定crate源码及许可随wheel提供，不单独发布sdist。
 

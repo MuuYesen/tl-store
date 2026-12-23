@@ -226,7 +226,7 @@ class CTraderReadOnlyExecutionClient(ExecutionClient):
                                 account["deposit_asset_id"], funds["currency"])
             wire_trader = raw["trader_after"]["trader"]
             observed = integer(funds["observed_utc_ns"])
-            balance, _ = project_funds(funds)
+            balance = project_funds(funds)
             balances, inventory = [balance], raw["reconcile_after"]
             raw_wallet = funds["raw"]
             wallet = dict(balance=raw_wallet["balance"], equity=raw_wallet["equity"],

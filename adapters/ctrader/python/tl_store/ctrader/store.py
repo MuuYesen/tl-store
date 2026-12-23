@@ -133,9 +133,9 @@ def build_adapter(config=None, *, account=None, client_id=None, client_secret=No
             raise ValueError('subscription differs from configured cTrader symbols')
         return bar
 
-    from .account_values import CTraderAccountValues
-    account_provider=(config.account_provider if config.account_provider is not None else
-                      CTraderAccountValues(session,config.options.expected_login))
+    # Default broker values: the Store's standard native account projection (AccountBalance total/free of the
+    # account state), the same for every adapter; an explicit provider is still honored.
+    account_provider=config.account_provider if config.account_provider is not None else 'native'
     return dict(api_version=2, config=config.node_config,
         data_factories={'CTRADER': data_factory},
         exec_factories={'CTRADER': exec_factory},
