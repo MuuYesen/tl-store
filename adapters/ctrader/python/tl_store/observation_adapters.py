@@ -8,8 +8,9 @@ from nautilus_trader.model import AssetClass, BarType
 
 
 def _descriptor(name):
-    from importlib import import_module
-    return import_module(f"tl_store.{name}.descriptor").DESCRIPTOR
+    import json
+    from importlib import resources
+    return json.loads(resources.files("tl_store").joinpath("descriptors", f"{name}.json").read_text(encoding="utf-8"))
 
 
 def _from(descriptor, **fields):
