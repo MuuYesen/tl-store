@@ -111,35 +111,12 @@ class MT5ExecutionClient(ExecutionClient):
         balance = m.AccountBalance(m.Money.from_decimal(total, currency),
                                    m.Money.from_decimal(locked, currency),
                                    m.Money.from_decimal(total - locked, currency))
-        # Broker-neutral account block (generic ACCOUNT_OBSERVATION v2): the only record of this sample
-        # (log volume: the broker-shaped ``mt5_funds`` / ``mt5_open_positions`` copies are no longer written). ``account_ts_ns`` is stamped
-        # by ``_emit_funds`` with the event clock; positions are added by ``_observe_account``.
-        v2 = {"version": 2,
-              "account": {"currency": account["currency"], "equity": str(equity), "available_margin": str(free),
-                          "margin_used": str(margin)},
-              "positions_complete": False}
-        if account.get("balance") is not None:
-            try:
-                v2["account"]["balance"] = format(number(account["balance"]), "f")
-            except ValueError:
-                # An unavailable native cash balance leaves the other account facts usable.
-                pass
-        profit = account.get("profit")
-        if profit is not None:
-            try:
-                profit = number(profit)
-            except ValueError:
-                profit = None
-            if profit is not None:
-                v2["account"]["unrealized_pnl"] = str(profit)
-        return balance, {"account_facts": v2}
+        return balance
 
     def _emit_funds(self, account, *, source_ns=None):
-        balance, raw = account
         if source_ns is None:
             source_ns = self.clock.timestamp_ns()
-        raw["account_facts"]["account_ts_ns"] = source_ns
-        self.generate_account_state([balance], [], True, source_ns, raw)
+        self.generate_account_state([account], [], True, source_ns)
 
     async def _query_account(self, command):
         # The periodic request can share an already running observation.
@@ -174,88 +151,12 @@ class MT5ExecutionClient(ExecutionClient):
             await self._observe_account(gateway)
 
     async def _observe_account(self, gateway):
-        requested_at = time.time_ns()
-        response = await gateway.request("account", {"with_full_positions": True})
-        received_at = time.time_ns()
-        position_clock = None
-        bundled = isinstance(response, dict) and "account" in response
-        if bundled:
-            account = response["account"]
-            observed_ns = response.get("account_ts_ns")
-            position_clock = response.get("positions_ts_ns")
-            if (type(observed_ns) is not int or type(position_clock) is not int
-                    or not requested_at <= observed_ns <= position_clock <= received_at):
-                raise ValueError("Unproven MT5 account and positions timestamps")
-            positions = response.get("positions")
-        else:
-            account = response
-            observed_ns = self.clock.timestamp_ns()
+        """One standard ``AccountState`` (equity/margin/free) per observation; positions and valuation are the node
+        cache's, the same for every adapter."""
+        account = await gateway.request("account")
         funds = self._project_account(account)
-        try:
-            if not bundled:
-                async with asyncio.timeout(3):
-                    positions = await gateway.request("positions")
-                position_clock = self.clock.timestamp_ns()
-            proof = self._open_position_evidence(gateway, account, observed_ns, positions,
-                                                 position_clock)
-        except (MT5GatewayError, TimeoutError, KeyError, TypeError, ValueError):
-            proof = None
-        if proof is not None:
-            funds[1]["account_facts"].update(self._positions_v2(gateway, proof))
         if not self._account_observation_needed:
-            self._emit_funds(funds, source_ns=observed_ns)
-
-    def _positions_v2(self, gateway, proof):
-        """Valued position list of the observation: entry notional per position (open_price)."""
-        items = []
-        for row in proof["positions"]:
-            spec = gateway.instruments[row["symbol"]]
-            size = number(row["contract_size"])
-            quantity = number(row["volume"]) * size
-            price = number(row["price_open"])
-            entry = {
-                "instrument": f"{row['symbol']}.{self.venue}", "side": "BUY" if row["type"] == 0 else "SELL",
-                "qty": format(quantity, "f"), "avg_price": format(price, "f"),
-                "market_value": format(quantity * price, "f"),
-                "valuation": {"method": "open_price", "ccy": row["profit_currency"], "ts": proof["positions_ts_ns"]},
-            }
-            if row.get("identifier") is not None:
-                entry["position_id"] = str(row["identifier"])
-            if row.get("price_current") is not None:
-                entry["mark_price"] = format(number(row["price_current"]), "f")
-            items.append(entry)
-        return {"positions": items, "positions_complete": True,
-                "positions_ts_ns": proof["positions_ts_ns"], "positions_method": "open_price"}
-
-    def _open_position_evidence(self, gateway, account, observed_ns, positions, position_clock):
-        # A successful native positions_get with no arguments covers the account.
-        if not isinstance(positions, list) or len(positions) > 128:
-            return None
-        rows = []
-        for item in positions:
-            symbol = item["symbol"]
-            spec = gateway.instruments.get(symbol)
-            if spec is None:
-                return None
-            entry = {
-                "identifier": item["identifier"], "symbol": symbol, "type": item["type"],
-                "volume": str(number(item["volume"])), "price_open": str(number(item["price_open"])),
-                "contract_size": str(number(spec["trade_contract_size"])),
-                "profit_currency": spec["currency_profit"],
-            }
-            if item.get("price_current") is not None:
-                try:
-                    current = number(item["price_current"])
-                except ValueError:
-                    current = None
-                if current is not None and current > 0:
-                    entry["price_current"] = str(current)
-            rows.append(entry)
-        return {
-            "schema_version": 1, "scope": "full_account", "account_id": account["login"],
-            "server": account["server"], "currency": account["currency"], "account_ts_ns": observed_ns,
-            "positions_ts_ns": position_clock, "positions": rows,
-        }
+            self._emit_funds(funds)
 
     @staticmethod
     def _time_ns(value):

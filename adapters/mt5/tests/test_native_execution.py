@@ -335,7 +335,7 @@ def test_placed_transaction_is_independent_of_terminal_polling(tmp_path, state, 
     run_case(tmp_path, scenario, clock_facts=True, transactions=[event])
 
 
-def test_account_query_preserves_unfiltered_native_positions(tmp_path):
+def test_account_query_reads_the_account_once_and_publishes_the_standard_state(tmp_path):
     async def scenario(config, calls):
         client, _ = native_client(config)
         outputs = observe_native_outputs(client)
@@ -343,19 +343,14 @@ def test_account_query_preserves_unfiltered_native_positions(tmp_path):
             await client._connect()
             before = len(calls)
             await client._query_account(None)
-            assert calls[before:] == [('account', {"with_full_positions": True}), ('positions', {})]
-            raw = outputs[-1][1][-1]
-            assert set(raw) == {'account_facts'}  # no broker-shaped duplicate of the same sample
-            block = raw['account_facts']
-            assert block['positions_complete'] is True
-            assert block['account_ts_ns'] <= block['positions_ts_ns']
-            assert block['positions'] == []
+            assert calls[before:] == [('account', {})]  # one standard account read, no positions request
+            assert outputs[-1][0] == "generate_account_state" and len(outputs[-1][1]) == 4  # no adapter-private info
         finally:
             await client._disconnect()
     run_case(tmp_path, scenario, clock_facts=True)
 
 
-def test_verified_fill_schedules_nonblocking_full_account_read(tmp_path):
+def test_verified_fill_schedules_a_nonblocking_account_read(tmp_path):
     async def scenario(config, calls):
         client, orders = native_client(config)
         outputs = observe_native_outputs(client)
@@ -364,9 +359,8 @@ def test_verified_fill_schedules_nonblocking_full_account_read(tmp_path):
             await client._submit_order(buy(orders, "C01"))
             assert outputs[-1][0] == "generate_order_filled"
             await asyncio.wait_for(client._account_observation_task, timeout=1)
-            positions = outputs[-1][1][-1]["account_facts"]
-            assert positions["positions_complete"] is True
-            assert calls[-2:] == [("account", {"with_full_positions": True}), ("positions", {})]
+            assert outputs[-1][0] == "generate_account_state"
+            assert calls[-1] == ("account", {})
             assert sum(op == "send" for op, _ in calls) == 1
         finally:
             await client._disconnect()
@@ -412,25 +406,6 @@ def test_fill_during_account_read_coalesces_and_disconnect_cancels(tmp_path):
 
 
 
-def test_post_fill_observation_omits_unproven_positions(tmp_path):
-    replies = {"positions": []}
-
-    async def scenario(config, _calls):
-        client, orders = native_client(config)
-        outputs = observe_native_outputs(client)
-        try:
-            await client._connect()
-            replies["positions"] = [{"symbol": "FOREIGN"}]
-            await client._submit_order(buy(orders, "C01"))
-            await asyncio.wait_for(client._account_observation_task, timeout=1)
-            assert outputs[-1][0] == "generate_account_state"
-            assert outputs[-1][1][-1]["account_facts"]["positions_complete"] is False
-            assert "positions" not in outputs[-1][1][-1]["account_facts"]
-        finally:
-            await client._disconnect()
-    run_case(tmp_path, scenario, clock_facts=True, replies=replies)
-
-
 def test_account_mismatch_preserves_periodic_error_and_publishes_no_sample(tmp_path, caplog):
     replies = {}
 
@@ -445,7 +420,7 @@ def test_account_mismatch_preserves_periodic_error_and_publishes_no_sample(tmp_p
             with pytest.raises(MT5GatewayError, match="ACCOUNT_MISMATCH"):
                 await client._query_account(None)
             assert len(outputs) == before
-            assert calls[-1] == ("account", {"with_full_positions": True})
+            assert calls[-1] == ("account", {})
             assert "ACCOUNT_MISMATCH" in caplog.text
         finally:
             await client._disconnect()
@@ -453,195 +428,6 @@ def test_account_mismatch_preserves_periodic_error_and_publishes_no_sample(tmp_p
     # Keep the mock's override mapping shared so startup uses the valid account.
     replies["unused"] = None
     run_case(tmp_path, scenario, clock_facts=True, replies=replies)
-
-
-def test_account_observation_carries_broker_neutral_v2_block(tmp_path):
-    async def scenario(config, calls):
-        client, orders = native_client(config)
-        outputs = observe_native_outputs(client)
-        try:
-            await client._connect()
-            startup = outputs[-1][1][-1]["account_facts"]
-            assert startup["version"] == 2 and startup["positions_complete"] is False
-            assert startup["account_ts_ns"] == outputs[-1][1][-2]
-            await client._submit_order(buy(orders, "C01"))
-            await asyncio.wait_for(client._account_observation_task, timeout=1)
-            raw = outputs[-1][1][-1]
-            block = raw["account_facts"]
-            assert set(raw) == {"account_facts"}
-            account = block["account"]
-            assert Decimal(account["equity"]) - Decimal(account["margin_used"]) == Decimal(account["available_margin"])
-            assert block["account_ts_ns"] <= block["positions_ts_ns"]
-            assert block["positions_complete"] is True and block["positions_method"] == "open_price"
-            assert all(Decimal(p["market_value"]) == Decimal(p["qty"]) * Decimal(p["avg_price"])
-                       for p in block["positions"])
-            assert all(p["valuation"]["method"] == "open_price" for p in block["positions"])
-        finally:
-            await client._disconnect()
-    run_case(tmp_path, scenario, clock_facts=True)
-
-
-def test_position_items_do_not_declare_the_broker_base_currency_as_quantity_unit(tmp_path):
-    async def scenario(config, calls):
-        client, _ = native_client(config)
-        gateway = SimpleNamespace(instruments={"BTCUSD": {"currency_base": "USD"}})
-        proof = {"positions_ts_ns": 7, "positions": [dict(
-            symbol="BTCUSD", contract_size="1", volume="0.01", price_open="60000", type=0, profit_currency="USD")]}
-        block = client._positions_v2(gateway, proof)
-        item, = block["positions"]
-        # The broker base currency (USD on this CFD) is not a quantity unit; the strategy declares its own.
-        assert "qty_unit" not in item and item["qty"] == "0.01" and item["market_value"] == "600.00"
-    run_case(tmp_path, scenario, clock_facts=True)
-
-
-def test_position_items_carry_price_current_as_mark_price_and_position_id(tmp_path):
-    async def scenario(config, calls):
-        client, _ = native_client(config)
-        gateway = SimpleNamespace(instruments={"BTCUSD": {"currency_base": "USD", "trade_contract_size": 1, "currency_profit": "USD"}})
-        proof = client._open_position_evidence(
-            gateway, {"login": 1, "server": "s", "currency": "USD"}, 5,
-            [{"identifier": 2164595877, "symbol": "BTCUSD", "type": 0, "volume": 0.01, "price_open": 60000, "price_current": 61234.5}],
-            7,
-        )
-        block = client._positions_v2(gateway, proof)
-        item, = block["positions"]
-        assert item["position_id"] == "2164595877"
-        assert item["mark_price"] == "61234.5"
-        assert item["avg_price"] == "60000"
-        assert item["market_value"] == "600.00"
-    run_case(tmp_path, scenario, clock_facts=True)
-
-@pytest.mark.parametrize(('profit', 'expected'), [('-1.25', '-1.25'), ('0', '0'), (None, None), ('NaN', None)])
-def test_account_observation_reports_native_profit_when_valid(tmp_path, profit, expected):
-    def broker(op, params, default):
-        if op == 'account' and profit is not None:
-            return dict(default, profit=profit)
-        return default
-
-    async def scenario(config, _calls):
-        client, _ = native_client(config)
-        outputs = observe_native_outputs(client)
-        try:
-            await client._connect()
-            block = outputs[-1][1][-1]['account_facts']['account']
-            assert block.get('unrealized_pnl') == expected
-            assert ('unrealized_pnl' in block) == (expected is not None)
-        finally:
-            await client._disconnect()
-
-    run_case(tmp_path, scenario, clock_facts=True, broker=broker)
-
-
-@pytest.mark.parametrize("positions", [[], None])
-def test_combined_account_and_positions_uses_one_rpc_and_preserves_native_clocks(tmp_path, positions):
-    stamped = {}
-
-    def broker(op, params, default):
-        if op == "account" and params == {"with_full_positions": True}:
-            stamped.update(account_ts_ns=time.time_ns(), positions_ts_ns=time.time_ns())
-            return dict(account=default, positions=positions, **stamped)
-        return default
-
-    async def scenario(config, calls):
-        client, _ = native_client(config)
-        outputs = observe_native_outputs(client)
-        await client._connect()
-        try:
-            before = len(calls)
-            await client._query_account(None)
-            assert calls[before:] == [("account", {"with_full_positions": True})]
-            raw = outputs[-1][1][-1]
-            assert raw["account_facts"]["account_ts_ns"] == stamped["account_ts_ns"]
-            if positions is None:
-                assert raw["account_facts"]["positions_complete"] is False
-            else:
-                assert raw["account_facts"]["positions"] == []
-                assert raw["account_facts"]["positions_ts_ns"] == stamped["positions_ts_ns"]
-        finally:
-            await client._disconnect()
-
-    run_case(tmp_path, scenario, clock_facts=True, broker=broker)
-
-
-@pytest.mark.parametrize(("native_balance", "expected"), [
-    ("118.25", "118.25"), ("0", "0"), ("-4.25", "-4.25"), (None, None), ("NaN", None),
-])
-def test_combined_account_preserves_optional_native_balance(tmp_path, native_balance, expected):
-    def broker(op, params, default):
-        if op == "account" and params == {"with_full_positions": True}:
-            account = dict(default)
-            if native_balance is not None:
-                account["balance"] = native_balance
-            return dict(account=account, positions=[], account_ts_ns=time.time_ns(),
-                        positions_ts_ns=time.time_ns())
-        return default
-
-    async def scenario(config, _calls):
-        client, _ = native_client(config)
-        outputs = observe_native_outputs(client)
-        await client._connect()
-        try:
-            await client._query_account(None)
-            raw = outputs[-1][1][-1]
-            account = raw["account_facts"]["account"]
-            assert account.get("balance") == expected
-            assert ("balance" in account) == (expected is not None)
-            assert Decimal(account["equity"]) - Decimal(account["margin_used"]) == Decimal(account["available_margin"])
-        finally:
-            await client._disconnect()
-
-    run_case(tmp_path, scenario, clock_facts=True, broker=broker)
-
-
-@pytest.mark.parametrize(("native_balance", "expected"), [
-    ("118.25", "118.25"), ("0", "0"), ("-4.25", "-4.25"), (None, None), ("NaN", None),
-])
-def test_combined_account_preserves_optional_native_balance(tmp_path, native_balance, expected):
-    def broker(op, params, default):
-        if op == "account" and params == {"with_full_positions": True}:
-            account = dict(default)
-            if native_balance is not None:
-                account["balance"] = native_balance
-            return dict(account=account, positions=[], account_ts_ns=time.time_ns(),
-                        positions_ts_ns=time.time_ns())
-        return default
-
-    async def scenario(config, _calls):
-        client, _ = native_client(config)
-        outputs = observe_native_outputs(client)
-        await client._connect()
-        try:
-            await client._query_account(None)
-            raw = outputs[-1][1][-1]
-            account = raw["account_facts"]["account"]
-            assert account.get("balance") == expected
-            assert ("balance" in account) == (expected is not None)
-            assert Decimal(account["equity"]) - Decimal(account["margin_used"]) == Decimal(account["available_margin"])
-        finally:
-            await client._disconnect()
-
-    run_case(tmp_path, scenario, clock_facts=True, broker=broker)
-
-
-def test_combined_account_rejects_a_timestamp_outside_its_request(tmp_path):
-    def broker(op, params, default):
-        if op == "account" and params:
-            return dict(account=default, account_ts_ns=1, positions=[], positions_ts_ns=2)
-        return default
-
-    async def scenario(config, _calls):
-        client, _ = native_client(config)
-        outputs = observe_native_outputs(client)
-        await client._connect()
-        try:
-            baseline = len(outputs)
-            with pytest.raises(ValueError, match="Unproven MT5"):
-                await client._query_account(None)
-            assert len(outputs) == baseline
-        finally:
-            await client._disconnect()
-
-    run_case(tmp_path, scenario, clock_facts=True, broker=broker)
 
 
 def closed_sessions(op, params, default):
