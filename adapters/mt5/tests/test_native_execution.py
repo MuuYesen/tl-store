@@ -487,3 +487,85 @@ def test_an_order_filled_without_a_placed_announcement_is_accepted_before_its_fi
         finally:
             await client._disconnect()
     run_case(tmp_path, scenario, clock_facts=True)
+
+
+def _fast_refresh(monkeypatch, seconds=0.05, grace=0.3):
+    from tl_store.mt5 import native_execution
+    monkeypatch.setattr(native_execution, "ACCOUNT_REFRESH_SECONDS", seconds)
+    monkeypatch.setattr(native_execution, "ACCOUNT_FAILURE_GRACE_SECONDS", grace)
+
+
+def test_connected_client_rereads_the_account_without_any_fill(tmp_path, monkeypatch):
+    _fast_refresh(monkeypatch)
+
+    async def scenario(config, calls):
+        client, _ = native_client(config)
+        outputs = observe_native_outputs(client)
+        try:
+            await client._connect()
+            before = sum(op == "account" for op, _ in calls)
+            states = sum(name == "generate_account_state" for name, _ in outputs)
+            await asyncio.sleep(0.4)
+            assert sum(op == "account" for op, _ in calls) - before >= 3
+            assert sum(name == "generate_account_state" for name, _ in outputs) - states >= 3
+        finally:
+            await client._disconnect()
+        assert client._account_refresh_task is None
+    run_case(tmp_path, scenario, clock_facts=True)
+
+
+def test_transient_account_read_failures_keep_the_state_and_retry(tmp_path, monkeypatch):
+    _fast_refresh(monkeypatch, grace=5)
+    silent = {"on": False}
+
+    def broker(op, params, default):
+        return "SILENT" if op == "account" and silent["on"] else default
+
+    async def scenario(config, calls):
+        client, _ = native_client(config)
+        outputs = observe_native_outputs(client)
+        lost = []
+        client.on_stream_loss = lambda: lost.append(1)
+        try:
+            await client._connect()
+            silent["on"] = True
+            await asyncio.sleep(0.6)  # reads time out (0.3 s) but stay within the grace
+            assert not lost
+            silent["on"] = False
+            states = sum(name == "generate_account_state" for name, _ in outputs)
+            await asyncio.sleep(0.8)
+            assert sum(name == "generate_account_state" for name, _ in outputs) > states
+            assert not lost
+        finally:
+            await client._disconnect()
+    run_case(tmp_path, scenario, clock_facts=True, broker=broker)
+
+
+def test_persistent_failure_or_identity_change_is_reported_as_lost(tmp_path, monkeypatch):
+    _fast_refresh(monkeypatch, grace=0.2)
+    mode = {"v": None}
+
+    def broker(op, params, default):
+        if op == "account" and mode["v"] == "silent":
+            return "SILENT"
+        if op == "account" and mode["v"] == "other":
+            return dict(default, login=99)
+        return default
+
+    async def scenario(config, calls):
+        for failure, expected_by in (("other", 0.3), ("silent", 2.5)):
+            client, _ = native_client(config)
+            observe_native_outputs(client)
+            lost = []
+            client.on_stream_loss = lambda: lost.append(1)
+            mode["v"] = None
+            try:
+                await client._connect()
+                mode["v"] = failure
+                await asyncio.sleep(expected_by)
+                assert lost == [1], failure  # once, and the loop has ended
+                assert client._account_refresh_task.done()
+            finally:
+                mode["v"] = None
+                await client._disconnect()
+    run_case(tmp_path, scenario, clock_facts=True, broker=broker)
