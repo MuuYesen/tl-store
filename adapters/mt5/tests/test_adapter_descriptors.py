@@ -43,3 +43,18 @@ def test_the_ctrader_templates_come_from_the_descriptor():
     assert (venue, account_id, bar_price, unit) == ("CTRADER", "CTRADER-100001", CTRADER["bar_price"],
                                                     CTRADER["quantity_unit"]["kind"])
     assert identity == "CTRADER:live:42:100001"
+
+
+def test_descriptor_entry_points_are_valid_object_references():
+    """Strict importlib_metadata (>=8) validates every entry point value on construction: a file path breaks all entry_points() calls."""
+    import tomllib
+    from importlib.metadata import EntryPoint
+    from pathlib import Path
+
+    pyproject = tomllib.loads(next(p for p in Path(__file__).resolve().parents if (p / "pyproject.toml").is_file()).joinpath("pyproject.toml").read_text(encoding="utf-8"))
+    group = pyproject["project"]["entry-points"]["tradelearn.adapter_descriptors"]
+    assert set(group) == {"ctrader", "mt5"}
+    for name, value in group.items():
+        point = EntryPoint(name=name, value=value, group="tradelearn.adapter_descriptors")
+        assert point.module == "tl_store.descriptors" and point.attr == name
+        assert resources.files("tl_store").joinpath("descriptors", f"{point.attr}.json").is_file()

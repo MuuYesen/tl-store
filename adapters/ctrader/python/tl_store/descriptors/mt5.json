@@ -120,5 +120,6 @@
   "valuation_policy": {
     "method": "open_price"
   },
-  "venue": "MT5"
+  "venue": "MT5",
+  "display_name": "MT5"
 }

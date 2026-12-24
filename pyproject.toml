@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "tl-store"
-version = "0.2.5"
+version = "0.2.6"
 description = "TradeLearn cTrader and MT5 adapters for official NautilusTrader"
 readme = "README.md"
 requires-python = ">=3.13,<3.15"
@@ -22,8 +22,8 @@ ctrader = "tl_store.ctrader:build_adapter"
 mt5 = "tl_store.mt5:build_adapter"
 
 [project.entry-points."tradelearn.adapter_descriptors"]
-ctrader = "tl_store/descriptors/ctrader.json"
-mt5 = "tl_store/descriptors/mt5.json"
+ctrader = "tl_store.descriptors:ctrader"
+mt5 = "tl_store.descriptors:mt5"
 
 [project.urls]
 Repository = "https://github.com/MuuYesen/TL-Store"
