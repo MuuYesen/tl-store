@@ -149,5 +149,6 @@
   "valuation_policy": {
     "method": "open_price"
   },
-  "venue": "CTRADER"
+  "venue": "CTRADER",
+  "display_name": "cTrader"
 }
