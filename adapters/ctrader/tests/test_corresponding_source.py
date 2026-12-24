@@ -164,8 +164,8 @@ def test_release_metadata_requires_exact_ctrader_and_mt5_discovery(monkeypatch):
     import check_release
 
     expected = (
-        "[tradelearn.adapter_descriptors]\nctrader = tl_store/descriptors/ctrader.json\n"
-        "mt5 = tl_store/descriptors/mt5.json\n"
+        "[tradelearn.adapter_descriptors]\nctrader = tl_store.descriptors:ctrader\n"
+        "mt5 = tl_store.descriptors:mt5\n"
         "[tradelearn.store_adapters]\nctrader = tl_store.ctrader:build_adapter\nmt5 = tl_store.mt5:build_adapter\n"
     )
     check_release.check_entry_points(expected)
