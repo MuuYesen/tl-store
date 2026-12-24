@@ -21,7 +21,7 @@
     ],
     "identity_template": "MT5:{environment}:{server}:{login}"
   },
-  "account_updates": "poll",
+  "account_updates": "push",
   "bar_price": "BID",
   "calendar": {
     "id": null,

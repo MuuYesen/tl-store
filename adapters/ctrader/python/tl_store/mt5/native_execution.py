@@ -22,6 +22,11 @@ from .reconciliation import MT5Reconciler
 
 LOG = logging.getLogger(__name__)
 SESSION_CACHE_SECONDS = 15
+# MT5 pushes no account stream. The client re-reads the account on this period while connected, so the cached
+# AccountState stays within the Monitor's 5 s account/positions pairing (observation_v2).
+ACCOUNT_REFRESH_SECONDS = 2
+# Transient read errors keep the last state and retry; failures lasting longer than this are reported as lost.
+ACCOUNT_FAILURE_GRACE_SECONDS = 30
 
 
 class MT5ExecutionClient(ExecutionClient):
@@ -37,6 +42,7 @@ class MT5ExecutionClient(ExecutionClient):
         self._reconciler = None
         self._account_observation_task = None
         self._account_observation_needed = False
+        self._account_refresh_task = None
         self._sessions = {}  # symbol -> (monotonic expiry, gateway session report)
 
     async def _connect(self):
@@ -65,6 +71,7 @@ class MT5ExecutionClient(ExecutionClient):
             for contract in transport._contracts.values():
                 self._handle_instrument(contract.instrument)
             self._emit_funds(account)
+            self._account_refresh_task = asyncio.create_task(self._refresh_account_periodically())
             if self.options.on_startup_positions is not None:
                 self.options.on_startup_positions(reports)
         except BaseException as error:
@@ -87,6 +94,10 @@ class MT5ExecutionClient(ExecutionClient):
         transport, self.transport = self.transport, None
         self._reconciler = None
         self._sessions.clear()
+        refresh, self._account_refresh_task = self._account_refresh_task, None
+        if refresh is not None:
+            refresh.cancel()
+            await asyncio.gather(refresh, return_exceptions=True)
         task, self._account_observation_task = self._account_observation_task, None
         self._account_observation_needed = False
         if task is not None:
@@ -117,6 +128,34 @@ class MT5ExecutionClient(ExecutionClient):
         if source_ns is None:
             source_ns = self.clock.timestamp_ns()
         self.generate_account_state([account], [], True, source_ns)
+
+    async def _refresh_account_periodically(self):
+        """Re-read the account every ``ACCOUNT_REFRESH_SECONDS`` through the shared single-flight observation.
+
+        A transient read error keeps the last state and retries on the next period; an account identity change
+        (login/server/margin mode) or errors lasting over ``ACCOUNT_FAILURE_GRACE_SECONDS`` are reported to the host
+        as a lost execution stream, once, and the loop ends."""
+        failing_since = None
+        while True:
+            await asyncio.sleep(ACCOUNT_REFRESH_SECONDS)
+            try:
+                await asyncio.shield(self._schedule_account_observation(after_fill=False))
+                failing_since = None
+                continue
+            except asyncio.CancelledError:
+                raise
+            except MT5GatewayError as error:
+                identity = error.code == "ACCOUNT_MISMATCH"
+                reason = error.code
+            except Exception as error:  # timeout, closed socket, malformed reply
+                identity, reason = False, type(error).__name__
+            now = time.monotonic()
+            failing_since = now if failing_since is None else failing_since
+            if identity or now - failing_since > ACCOUNT_FAILURE_GRACE_SECONDS:
+                LOG.error("MT5 account refresh lost: %s", reason)
+                if self.on_stream_loss is not None:
+                    self.on_stream_loss()
+                return
 
     async def _query_account(self, command):
         # The periodic request can share an already running observation.
