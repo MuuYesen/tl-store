@@ -103,10 +103,7 @@
     "note": "gateway volume in lots; Nautilus quantity = lots x contract size"
   },
   "review_capabilities": {
-    "detail_views": true,
-    "equity_returns": false,
-    "fill_realized": true,
-    "own_business_days": "always"
+    "fill_realized": true
   },
   "run_state_policy": {
     "calendar": null,

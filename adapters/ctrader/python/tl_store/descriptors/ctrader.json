@@ -132,10 +132,7 @@
     "note": ""
   },
   "review_capabilities": {
-    "detail_views": true,
-    "equity_returns": true,
-    "fill_realized": false,
-    "own_business_days": "declared_review_projection"
+    "fill_realized": false
   },
   "run_state_policy": {
     "calendar": null,
