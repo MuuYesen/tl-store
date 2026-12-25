@@ -7,26 +7,20 @@
 <a id="use-with-tradelearn"></a>
 ## 接入 TradeLearn
 
-TradeLearn 负责可选依赖的版本锁定：
+TradeLearn 通过可选依赖 extra 锁定与之配套的 tl-store 版本：
 
 ```sh
-python -m pip install "trade-learn[nautilus,tl-store]==0.3.2"
+python -m pip install "trade-learn[nautilus,tl-store]"
 ```
 
-**正式 TradeLearn 0.3.2 选择 Store 0.2.1a4，而不是 a8。** 安装 extra 不会自动选择新 Store。请使用所选 TL 发行版对应的版本和导入方式；新的 `bt.stores.NautilusStore`、普通 `bt.Strategy` 透明接线仍属 TL 后续候选，不能套用到旧正式版。
-
-a5新增原生只读观察状态及有界订单／成交分页，a6新增标准 NA 盘口订阅和只读拒绝码。适配器独立升级不要求未变化的 TradeLearn 代码同时发行。
-
-0.2.1a8已正式发布，修正零数量盘口、非完整观察簿删除幂等和清理错误遮蔽原始错误。a7的盘口观察精度修复保留；旧发行字节不覆盖。公开版本元数据与文件SHA为安装依据，随包对应源码保留其构建时快照。
-
-显式 `trade-learn==0.3.2` + `tl-store==0.2.1a8` + 官方 `nautilus_trader==2.0.0rc7` 已在Mac CP313实际安装、pip check及76项适配器/工厂/原生节点测试通过；这不修改032 extra中的a4锁，也不表示全部策略或自然券商能力已重新验收。新组合应显式选择版本，不与旧extra的不同固定版本混装。
+适配器独立升级，不要求未变化的 TradeLearn 代码同时发行；请使用所选 TradeLearn 发行版对应的版本和导入方式（TradeLearn 0.5.8 的 extra 锁定 `tl-store==0.2.6`，需要更新的适配器时显式安装 `tl-store`）。
 
 ## 独立安装
 
-当前已发布版本为 **0.2.1a8（Alpha）**，使用 CPython **3.13 或 3.14**：
+当前版本为 **0.2.7（Alpha）**，使用 CPython **3.13 或 3.14**：
 
 ```sh
-python -m pip install "tl-store==0.2.1a8"
+python -m pip install "tl-store==0.2.7"
 python -m pip check
 ```
 
@@ -78,7 +72,7 @@ Nautilus 标准行情与执行工厂可装配只读观测。MT5 的 `MT5Executio
 候选执行工厂已通过正式 NautilusTrader `2.0.0rc7` 的离线 LiveNode 装配和回环执行测试。`tl_store.mt5.store.build_adapter` 可离线验证 Store API 2 和 BTCUSD 一秒 mid 行情装配。装配要求独立的只读与执行监听端口及令牌，以及保留未决订单的原生对账策略。
 启动与重连候选按券商订单、成交、稳定持仓标识对账。使用独立查询补齐窗口边界的开仓或平仓成交，核对活动委托和持仓在读取期间保持一致。
 适配器确认成交时会保存券商原始时间和 UTC 结果，重连按原订单或成交票号读回。缺失有效时钟证据或存在未决意图时停止启动。
-未发布的源码候选 `0.2.1a9` 声明 `tradelearn.store_adapters` 中的 `mt5 = tl_store.mt5:build_adapter`。发现入口不会读凭据、打开网络或启用交易。使用配置装配前须安装 MT5 可选依赖 `tl-store[mt5]`；cTrader 的 API 和安装路径继续沿用。
+适配器声明 `tradelearn.store_adapters` 中的 `mt5 = tl_store.mt5:build_adapter`。发现入口不会读凭据、打开网络或启用交易。使用配置装配前须安装 MT5 可选依赖 `tl-store[mt5]`；cTrader 的 API 和安装路径继续沿用。
 `MT5StoreConfig.allow_demo_read` 默认为 `False`，两个客户端均保持离线。显式设为 `True` 后，仅允许行情工厂对所登记 Demo 网关做只读资格连接，并核验网关角色、服务器、原生账号、Demo 模式、品种和账户币种。独立开关 `allow_demo_execution` 默认为 `False`。同时显式启用两个开关时，交易节点通过执行网关核验 Demo 账户、对冲模式、时钟、持仓、挂单及意图日志，再接受市价 IOC/FOK 委托。真实 Demo 验收仍待完成。
 
 ```sh

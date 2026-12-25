@@ -23,7 +23,7 @@ from .reconciliation import MT5Reconciler
 LOG = logging.getLogger(__name__)
 SESSION_CACHE_SECONDS = 15
 # MT5 pushes no account stream. The client re-reads the account on this period while connected, so the cached
-# AccountState stays within the Monitor's 5 s account/positions pairing (observation_v2).
+# AccountState stays within the observer's 5 s account/positions pairing (observation_v2).
 ACCOUNT_REFRESH_SECONDS = 2
 # Transient read errors keep the last state and retry; failures lasting longer than this are reported as lost.
 ACCOUNT_FAILURE_GRACE_SECONDS = 30

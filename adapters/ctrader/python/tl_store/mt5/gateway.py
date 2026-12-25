@@ -1,4 +1,4 @@
-"""Authenticated client for the LeafQuant MT5 terminal protocol."""
+"""Authenticated client for the MT5 terminal protocol."""
 
 import asyncio
 from dataclasses import dataclass
