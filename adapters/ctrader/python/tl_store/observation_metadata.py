@@ -145,5 +145,5 @@ class ObservationMetadata:
     @classmethod
     def from_nautilus_data(cls, value):
         if not isinstance(value, CustomData) or value.data_type != _TYPE or not isinstance(value.data, cls):
-            raise ValueError("Expected LeafQuant observation metadata")
+            raise ValueError("Expected observation metadata")
         return value.data

@@ -1,6 +1,6 @@
 # cTrader 适配器
 
-cTrader是 **TradeLearn适配器集合TL-Store** 的首个内置组件，随 `tl-store 0.2.1a7` 发行，导入路径为 `tl_store.ctrader`。安装命令、Python／平台范围见[集合说明](../../README.md)。
+cTrader是 **TradeLearn适配器集合TL-Store** 的首个内置组件，导入路径为 `tl_store.ctrader`。安装命令、Python／平台范围见[集合说明](../../README.md)。
 
 当前组件通过未修改的官方 `nautilus_trader==2.0.0rc7` 承接执行与行情，也可独立装配到该框架。
 
