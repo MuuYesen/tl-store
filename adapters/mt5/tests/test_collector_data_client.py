@@ -128,8 +128,10 @@ def test_replay_keeps_native_sequence_and_uncalibrated_quotes(clients):
                 getattr(event, "data", None), ObservationMetadata) and event.data.kind == "gap"]
             assert len(gaps) == 1 and gaps[0].fields["missing_from"] == gaps[0].fields["missing_to"] == 2
             gateways[0].events.put_nowait(quote(7))
-            with pytest.raises(MT5GatewayError, match="QUOTE_GAP"):
+            with pytest.raises(MT5GatewayError, match="QUOTE_GAP") as raised:
                 await client._reader
+            assert raised.value.diagnostic["next_sequence"] == 7 and raised.value.diagnostic["missing"] >= 1
+            assert set(raised.value.diagnostic) == {"previous_session", "next_session", "previous_sequence", "next_sequence", "missing"}
         finally:
             await client._runtime.lifecycle('disconnect')
 
