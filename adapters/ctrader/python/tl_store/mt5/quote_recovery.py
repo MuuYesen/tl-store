@@ -93,7 +93,14 @@ class QuoteRecovery:
                 # replay page is already what the journal retained (the rows are gone), so it is reported the same
                 # way as any other gap: a gap frame, not a protocol error that kills the reader.
                 if require_consecutive and not replay:
-                    raise MT5GatewayError("QUOTE_GAP", "MT5 quote stream is not contiguous")
+                    error = MT5GatewayError("QUOTE_GAP", "MT5 quote stream is not contiguous")
+                    # Bounded, non-secret evidence for the collector's health diagnostics (identifiers and counters only).
+                    error.diagnostic = {
+                        "previous_session": previous, "next_session": session,
+                        "previous_sequence": last, "next_sequence": sequence,
+                        "missing": (sequence - last - 1) if session == previous else None,
+                    }
+                    raise error
                 if session == previous and sequence <= last:
                     raise MT5GatewayError("PROTOCOL_ERROR", "MT5 quote cursor did not advance")
                 gap = dict(stream="quote", previous_session=previous, next_session=session)
