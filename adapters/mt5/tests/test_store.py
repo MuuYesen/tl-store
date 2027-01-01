@@ -9,7 +9,7 @@ import tomllib
 import pytest
 from nautilus_trader import model as m
 from nautilus_trader.common import Cache, Clock, Environment, LoggerConfig
-from nautilus_trader.config import DataClientConfig, ExecutionClientConfig
+from nautilus_trader.config import DataClientConfig, ExecutionClientConfig, StrategyConfig
 from nautilus_trader.live import LiveExecutionEngineConfig, LiveNode, LiveNodeConfig, SubmissionRecoveryPolicy
 
 from tl_store.mt5.execution import MT5ExecutionConfig
@@ -34,6 +34,7 @@ def configure(tmp_path, *, symbol="BTCUSD", reconciliation=True,
             data_clients={"MT5": DataClientConfig()}, exec_clients={"MT5": ExecutionClientConfig()},
         ),
         state_dir=tmp_path/"state",
+        strategy_config=StrategyConfig(strategy_id=m.StrategyId("IC-001"), oms_type=m.OmsType.HEDGING),
     )
 
 
@@ -235,3 +236,19 @@ def test_store_demo_execution_uses_native_submit_and_reconciliation(tmp_path):
             await client._disconnect()
 
     run_case(tmp_path, scenario, clock_facts=True)
+
+
+@pytest.mark.parametrize("supported", [True, False])
+def test_without_a_strategy_config_an_older_tradelearn_is_refused_at_start(tmp_path, monkeypatch, supported):
+    from types import ModuleType
+    store = ModuleType("tradelearn_runtime.store")
+    store.NautilusStore = type("NautilusStore", (), {"_tradelearn_default_strategy_id": True} if supported else {})
+    monkeypatch.setitem(sys.modules, "tradelearn_runtime", ModuleType("tradelearn_runtime"))
+    monkeypatch.setitem(sys.modules, "tradelearn_runtime.store", store)
+    config = MT5StoreConfig(**dict(configure(tmp_path), strategy_config=None))
+    if supported:
+        assert build_adapter(config)["strategy_config"].strategy_id is None
+    else:
+        with pytest.raises(RuntimeError, match="upgrade trade-learn"):
+            build_adapter(config)
+
