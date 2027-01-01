@@ -9,6 +9,7 @@ from nautilus_trader.config import StrategyConfig
 from nautilus_trader.live import LiveNodeConfig, SubmissionRecoveryPolicy
 from nautilus_trader.model import AssetClass, BarType, InstrumentId, OmsType, Symbol, Venue
 
+from .._tradelearn import require_tradelearn
 from .execution import MT5ExecutionConfig
 from .gateway import MT5Gateway, private_endpoint
 from .market_data import MT5DataClientFactory, MT5DataConfig
@@ -65,22 +66,11 @@ class MT5StoreConfig:
             raise ValueError("MT5 Store requires an official hedging strategy configuration")
 
 
-def _require_default_strategy_id():
-    """Without a strategy_config the ID is left to TradeLearn; an older one would record it as the string "None"."""
-    try:
-        from tradelearn_runtime.store import NautilusStore
-    except ImportError:
-        return  # no TradeLearn: nothing can run this binding
-    if getattr(NautilusStore, '_tradelearn_default_strategy_id', None) is not True:
-        raise RuntimeError('upgrade trade-learn: this tl-store leaves the default strategy ID to TradeLearn')
-
-
 def build_adapter(config):
     """Assemble the API 2 binding without opening either gateway connection."""
     if not isinstance(config, MT5StoreConfig):
         raise TypeError("MT5StoreConfig required")
-    if config.strategy_config is None:
-        _require_default_strategy_id()
+    require_tradelearn()
     profile = config.execution.profile
     symbol, = profile.symbols
     instrument_id = InstrumentId(Symbol(symbol), Venue("MT5"))

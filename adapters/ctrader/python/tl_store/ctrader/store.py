@@ -5,6 +5,7 @@ from typing import Callable
 from nautilus_trader.live import LiveNodeConfig
 from nautilus_trader.config import StrategyConfig
 from .config import CTraderConfig, CTraderCredentials
+from .._tradelearn import require_tradelearn
 
 @dataclass(frozen=True)
 class CTraderStoreConfig:
@@ -74,6 +75,7 @@ def build_adapter(config=None, *, account=None, client_id=None, client_secret=No
                                            oms_type=OmsType.HEDGING))
     if not isinstance(config, CTraderStoreConfig):
         raise TypeError('CTraderStoreConfig required')
+    require_tradelearn()
     try:
         from tradelearn_runtime.store import NautilusStore
     except ImportError:
@@ -82,8 +84,6 @@ def build_adapter(config=None, *, account=None, client_id=None, client_secret=No
         raise RuntimeError('TradeLearn unified NautilusStore adapter API 2 required')
     if getattr(NautilusStore, '_tradelearn_store_interface', None) != 1:
         raise RuntimeError('TradeLearn Backtrader Store interface 1 required')
-    if getattr(NautilusStore, '_tradelearn_default_strategy_id', None) is not True:
-        raise RuntimeError('upgrade trade-learn: this tl-store leaves the default strategy ID to TradeLearn')
     from nautilus_trader.model import BarType, BarAggregation, PriceType, OmsType, StrategyId
     from .session import CTraderAccountSession
     from .factories import CTraderDataClientFactory, CTraderExecutionClientFactory
