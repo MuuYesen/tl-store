@@ -240,15 +240,12 @@ def test_store_demo_execution_uses_native_submit_and_reconciliation(tmp_path):
 
 @pytest.mark.parametrize("supported", [True, False])
 def test_without_a_strategy_config_an_older_tradelearn_is_refused_at_start(tmp_path, monkeypatch, supported):
-    from types import ModuleType
-    store = ModuleType("tradelearn_runtime.store")
-    store.NautilusStore = type("NautilusStore", (), {"_tradelearn_default_strategy_id": True} if supported else {})
-    monkeypatch.setitem(sys.modules, "tradelearn_runtime", ModuleType("tradelearn_runtime"))
-    monkeypatch.setitem(sys.modules, "tradelearn_runtime.store", store)
+    from types import SimpleNamespace
+    monkeypatch.setitem(sys.modules, "tradelearn", SimpleNamespace(__version__="0.6.0" if supported else "0.5.9"))
     config = MT5StoreConfig(**dict(configure(tmp_path), strategy_config=None))
     if supported:
         assert build_adapter(config)["strategy_config"].strategy_id is None
     else:
-        with pytest.raises(RuntimeError, match="upgrade trade-learn"):
+        with pytest.raises(RuntimeError, match="请升级 trade-learn 到 0.6.0"):
             build_adapter(config)
 
