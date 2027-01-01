@@ -24,7 +24,7 @@ def __getattr__(name):
         raise ImportError("MT5 requires the tl-store[mt5] optional dependencies") from error
 
 
-def build_adapter(config):
+def build_adapter(config=None, **parameters):
     """TradeLearn API 2 entry point. Discovery alone reads no state or network."""
     try:
         from .store import build_adapter as assemble
@@ -32,4 +32,4 @@ def build_adapter(config):
         if error.name != "websockets":
             raise
         raise ImportError("MT5 requires the tl-store[mt5] optional dependencies") from error
-    return assemble(config)
+    return assemble(config, **parameters)

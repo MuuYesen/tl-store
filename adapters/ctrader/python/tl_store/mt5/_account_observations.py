@@ -93,12 +93,13 @@ class AccountObservations:
         self.timeout = timeout
         self._next_history_start = 0.0
         self._history_lock = asyncio.Lock()
+        self._resolved_server = None
 
     def _currency(self, account):
         profile = self.options.profile
         currency = account.get("currency")
         if (type(account.get("login")) is not int or account["login"] != profile.login
-                or account.get("server") != profile.server or type(account.get("trade_mode")) is not int
+                or account.get("server") != (getattr(self, "_resolved_server", None) or profile.server) or type(account.get("trade_mode")) is not int
                 or account["trade_mode"] != 0 or not isinstance(currency, str) or not CURRENCY.fullmatch(currency)):
             raise MT5GatewayError("ACCOUNT_MISMATCH", "Unexpected MT5 account, currency or environment")
         return currency
@@ -109,6 +110,7 @@ class AccountObservations:
         async with asyncio.timeout(self.timeout), MT5Gateway(
             self.options.profile, self.options.token, readonly=True, timeout=self.options.timeout
         ) as gateway:
+            self._resolved_server = gateway.server
             currency = self._currency(gateway.account)
             if currency != self.options.currency:
                 raise MT5GatewayError("ACCOUNT_MISMATCH", "Unexpected registered MT5 account currency")
@@ -116,7 +118,7 @@ class AccountObservations:
             positions = await gateway.request("positions", {"symbol": self.symbol})
             if not isinstance(positions, list) or any(not isinstance(row, dict) for row in positions):
                 raise MT5GatewayError("PROTOCOL_ERROR", "Invalid positions response")
-            clocked = self.options.profile.server == CLOCK_SERVER
+            clocked = gateway.server == CLOCK_SERVER
             if clocked:
                 try:
                     orders = await gateway.request("orders", {"symbol": self.symbol})

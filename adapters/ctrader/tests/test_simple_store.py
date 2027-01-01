@@ -6,9 +6,9 @@ from tradelearn import engine as bt
 
 
 def simple(**changes):
-    parameters = dict(adapter='ctrader', account=100001, client_id='synthetic-client',
-        client_secret='synthetic-secret', access_token='synthetic-access',
-        refresh_token='synthetic-refresh', practice=True)
+    parameters = dict(adapter='ctrader', account=100001, demo=True,
+        credentials=dict(client_id='synthetic-client', client_secret='synthetic-secret',
+                         access_token='synthetic-access', refresh_token='synthetic-refresh'))
     parameters.update(changes)
     return __import__("tradelearn_runtime", fromlist=["NautilusStore"]).NautilusStore(**parameters)
 
@@ -16,7 +16,9 @@ def simple(**changes):
 def test_simple_inert_isolated_and_internal_bar(tmp_path, monkeypatch):
     monkeypatch.setenv('HOME', str(tmp_path))
     before = dict(os.environ)
-    a, b = simple(), simple(account=100002, refresh_token='other-refresh')
+    a, b = simple(), simple(account=100002, credentials=dict(
+        client_id='synthetic-client', client_secret='synthetic-secret',
+        access_token='synthetic-access', refresh_token='other-refresh'))
     feed = a.getdata(dataname='BTCUSD', timeframe=bt.TimeFrame.Seconds,
                      compression=1, price='mid')
     assert str(feed.bar_type) == 'BTCUSD.CTRADER-1-SECOND-MID-INTERNAL'
@@ -28,12 +30,14 @@ def test_simple_inert_isolated_and_internal_bar(tmp_path, monkeypatch):
     assert da.options.symbols == ('BTCUSD',)
     assert da.options.credentials.client_secret == 'synthetic-secret'
     assert 'synthetic-secret' not in repr(da.options)
-    assert not da.options.live and simple(practice=False).data_factories['CTRADER'].options.live
+    assert not da.options.live and simple(demo=False).data_factories['CTRADER'].options.live
     assert before == dict(os.environ) and not list(tmp_path.iterdir())
 
 
-@pytest.mark.parametrize('changes', [dict(account=True),dict(account=0),dict(practice='demo'),
-    dict(client_secret=''),dict(unknown=True)])
+@pytest.mark.parametrize('changes', [dict(account=True),dict(account=0),dict(demo='demo'),
+    dict(credentials=dict(client_id='synthetic-client', client_secret='',
+                          access_token='synthetic-access', refresh_token='synthetic-refresh')),
+    dict(unknown=True)])
 def test_invalid_connection_parameters(changes):
     with pytest.raises((TypeError, ValueError)):
         simple(**changes)
@@ -87,11 +91,13 @@ def test_same_native_lifecycle_releases_adapter_on_exit_and_failure(tmp_path, mo
     async def drain():calls.append('drain')
     # Newer TL also releases native host ownership after disposal. This mock
     # deliberately owns no native references; older formal TL needs no hook.
-    host=SimpleNamespace(frontend=None,drain=drain,_release_runtime_owner=lambda:None)
+    host=SimpleNamespace(frontend=None,drain=drain,_release_runtime_owner=lambda:None,
+                         bind_exec_algorithm=lambda algorithm:None)
     monkeypatch.setattr(store,'_make_host',lambda engine:host)
     class Node:
         def handle(self):return self
         def add_strategy(self,host):calls.append('add')
+        def add_exec_algorithm(self, algorithm):pass
         async def run_async(self):
             calls.append('run')
             assert engine._active_store_driver is store
@@ -108,8 +114,8 @@ def test_same_native_lifecycle_releases_adapter_on_exit_and_failure(tmp_path, mo
 
 def test_managed_follower_uses_existing_grant_without_seed_or_global_env(tmp_path, monkeypatch):
     monkeypatch.setenv('CTRADER_OPENAPI_TOKEN_ROLE', 'invalid-global-value')
-    store=simple(access_token=None,refresh_token=None,token_role='follower',
-        token_state=str(tmp_path/'existing.json'),grant_id='existing-managed-grant')
+    store=simple(credentials=dict(client_id='synthetic-client', client_secret='synthetic-secret'),
+        token_role='follower', token_state=str(tmp_path/'existing.json'),grant_id='existing-managed-grant')
     session=store.data_factories['CTRADER'].session
     assert session.options.credentials.role=='follower'
     assert session.native is not None

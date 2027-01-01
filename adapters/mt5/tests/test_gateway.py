@@ -4,7 +4,7 @@ import json
 import pytest
 from websockets.asyncio.server import serve
 
-from tl_store.mt5.gateway import GatewayProfile, MT5Gateway, MT5GatewayError
+from tl_store.mt5.gateway import GatewayProfile, MT5Gateway, MT5GatewayError, ServerBinding
 
 
 TOKEN = "test-bearer-not-a-real-credential"
@@ -104,6 +104,35 @@ def test_readonly_lease_validates_currency_and_closes_the_session(currency):
 
     closed = asyncio.Event()
     run_gateway_test(handler, scenario)
+
+
+def test_hello_adopts_account_server_and_requires_both_paths_to_agree():
+    binding = ServerBinding()
+
+    async def handler(ws, server_name):
+        await respond(ws, {"connected": True, "account_login": PROFILE.login,
+                           "account_server": server_name, "protocol_version": 1,
+                           "session": "gateway-1", "read_only": True})
+        await respond(ws, {"login": PROFILE.login, "server": server_name, "trade_mode": 0})
+        await respond(ws, [{"name": "BTCUSD", "digits": 2}])
+        await ws.wait_closed()
+
+    async def run():
+        async with serve(lambda ws: handler(ws, "Broker-A"), "127.0.0.1", 0) as first:
+            port = first.sockets[0].getsockname()[1]
+            profile = GatewayProfile(f"ws://127.0.0.1:{port}", PROFILE.login, "", True, ("BTCUSD",),
+                                     discover_server=True, server_binding=binding)
+            async with MT5Gateway(profile, TOKEN, readonly=True) as gateway:
+                assert gateway.server == "Broker-A" and binding.value == "Broker-A"
+        async with serve(lambda ws: handler(ws, "Broker-B"), "127.0.0.1", 0) as second:
+            port = second.sockets[0].getsockname()[1]
+            profile = GatewayProfile(f"ws://127.0.0.1:{port}", PROFILE.login, "", True, ("BTCUSD",),
+                                     discover_server=True, server_binding=binding)
+            with pytest.raises(MT5GatewayError, match="servers differ"):
+                async with MT5Gateway(profile, TOKEN, readonly=True):
+                    pytest.fail("mismatched servers became active")
+
+    asyncio.run(run())
 
 
 def test_plain_websockets_require_private_transport():

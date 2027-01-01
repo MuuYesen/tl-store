@@ -136,7 +136,10 @@ async def native_bars(request, open_gateway, *, server):
     bars, metadata, summary = [], [], dict(status="unsupported", complete=False)
     observed_ns = time.time_ns()
     if period is None or not bar_type.is_standard() or not bar_type.is_externally_aggregated():
-        summary["reason"] = "interval is not answerable from native history"
+        summary["reason"] = (
+            "MT5 native history covers only M1/M5/M15/M30/H1/H4/D1; "
+            "this interval has no native history"
+        )
     elif bar_type.spec.price_type != PriceType.BID:
         summary["reason"] = "price basis is not answerable from native history"
     else:

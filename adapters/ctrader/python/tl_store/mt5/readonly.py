@@ -41,7 +41,7 @@ class MT5ReadOnlyMarketLease:
         profile = self.gateway.profile
         mode = 0 if profile.demo else 2
         if (not isinstance(row, dict) or row.get("login") != profile.login
-                or row.get("server") != profile.server
+                or row.get("server") != self.gateway.server
                 or type(row.get("trade_mode")) is not int or row["trade_mode"] != mode
                 or row.get("currency") != self._expected_currency):
             await self.gateway.close()

@@ -1,7 +1,7 @@
 """Authenticated client for the MT5 terminal protocol."""
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import ipaddress
 import itertools
 import json
@@ -32,6 +32,22 @@ class MT5GatewayError(RuntimeError):
         super().__init__(f"{code}: {message}")
 
 
+class ServerBinding:
+    """Shared hello result so the read-only and execution gateways adopt one server name."""
+
+    def __init__(self):
+        self.value = None
+
+    def adopt(self, server):
+        if not isinstance(server, str) or not server or server.strip() != server or any(ord(c) < 32 for c in server):
+            raise MT5GatewayError("ACCOUNT_MISMATCH", "Unexpected MT5 account or protocol")
+        if self.value is None:
+            self.value = server
+        elif self.value != server:
+            raise MT5GatewayError("ACCOUNT_MISMATCH", "MT5 read-only and execution servers differ")
+        return self.value
+
+
 @dataclass(frozen=True)
 class GatewayProfile:
     endpoint: str
@@ -39,6 +55,8 @@ class GatewayProfile:
     server: str
     demo: bool
     symbols: tuple[str, ...]
+    discover_server: bool = False
+    server_binding: ServerBinding | None = field(default=None, compare=False, repr=False, hash=False)
 
     def __post_init__(self):
         address = urlsplit(self.endpoint)
@@ -62,7 +80,15 @@ class GatewayProfile:
                 raise ValueError("Unencrypted WebSocket requires an explicit private address")
         if type(self.login) is not int or not 0 < self.login < 2**63:
             raise ValueError("An exact positive MT5 login is required")
-        if (not isinstance(self.server, str) or not self.server
+        if type(self.discover_server) is not bool:
+            raise ValueError("An exact MT5 server and explicit account mode are required")
+        if self.discover_server:
+            if (not isinstance(self.server, str) or self.server.strip() != self.server
+                    or any(ord(c) < 32 for c in self.server) or type(self.demo) is not bool):
+                raise ValueError("An exact MT5 server and explicit account mode are required")
+            if self.server_binding is not None and not isinstance(self.server_binding, ServerBinding):
+                raise TypeError("MT5 server binding required")
+        elif (not isinstance(self.server, str) or not self.server
                 or self.server.strip() != self.server or any(ord(c) < 32 for c in self.server)
                 or type(self.demo) is not bool):
             raise ValueError("An exact MT5 server and explicit account mode are required")
@@ -116,6 +142,7 @@ class MT5Gateway:
         self._stream_subscribed = False
         self.account = {}
         self.instruments = {}
+        self.server = profile.server
 
     async def __aenter__(self):
         if self._socket is not None or self._retired:
@@ -127,19 +154,29 @@ class MT5Gateway:
         )
         self._reader = asyncio.create_task(self._read())
         try:
-            expected = (self.profile.login, self.profile.server)
             greeting = await self.request("hello")
+            reported_server = greeting.get("account_server") if isinstance(greeting, dict) else None
             if (not isinstance(greeting, dict) or greeting.get("connected") is not True
                     or greeting.get("protocol_version") != 1 or not greeting.get("session")
-                    or (greeting.get("account_login"), greeting.get("account_server")) != expected):
+                    or greeting.get("account_login") != self.profile.login
+                    or not isinstance(reported_server, str) or not reported_server):
                 raise MT5GatewayError("ACCOUNT_MISMATCH", "Unexpected MT5 account or protocol")
+            if self.profile.discover_server:
+                if self.profile.server_binding is not None:
+                    self.server = self.profile.server_binding.adopt(reported_server)
+                else:
+                    self.server = reported_server
+            elif reported_server != self.profile.server:
+                raise MT5GatewayError("ACCOUNT_MISMATCH", "Unexpected MT5 account or protocol")
+            else:
+                self.server = self.profile.server
             if (greeting.get("read_only") is not self.readonly
                     or (not self.readonly and greeting.get("trade_allowed") is not True)):
                 raise MT5GatewayError("ROLE_MISMATCH", "Gateway role does not match the requested session")
             self.account = await self.request("account")
             mode = 0 if self.profile.demo else 2
             if (not isinstance(self.account, dict)
-                    or (self.account.get("login"), self.account.get("server")) != expected
+                    or (self.account.get("login"), self.account.get("server")) != (self.profile.login, self.server)
                     or type(self.account.get("trade_mode")) is not int or self.account["trade_mode"] != mode):
                 raise MT5GatewayError("ACCOUNT_MISMATCH", "Unexpected MT5 account mode or identity")
             rows = await self.request("symbols", {"symbols": list(self.profile.symbols)})

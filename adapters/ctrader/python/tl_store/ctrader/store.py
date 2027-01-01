@@ -5,7 +5,32 @@ from typing import Callable
 from nautilus_trader.live import LiveNodeConfig
 from nautilus_trader.config import StrategyConfig
 from .config import CTraderConfig, CTraderCredentials
+from .._feed import compile_quote_bar, validate_quote_bar
 from .._tradelearn import require_tradelearn
+
+_OLD_FLAT = {
+    'practice': 'ctrader 的参数 practice 已改名为 demo：模拟环境写 demo=True，实盘写 demo=False',
+    'client_id': 'ctrader 的 client_id 写在 credentials 里：credentials={"client_id": ..., "client_secret": ..., "access_token": ..., "refresh_token": ...}',
+    'client_secret': 'ctrader 的 client_secret 写在 credentials 里：credentials={"client_id": ..., "client_secret": ..., "access_token": ..., "refresh_token": ...}',
+    'access_token': 'ctrader 的 access_token 写在 credentials 里：credentials={"client_id": ..., "client_secret": ..., "access_token": ..., "refresh_token": ...}',
+    'refresh_token': 'ctrader 的 refresh_token 写在 credentials 里：credentials={"client_id": ..., "client_secret": ..., "access_token": ..., "refresh_token": ...}',
+}
+_CREDENTIAL_KEYS = ('client_id', 'client_secret', 'access_token', 'refresh_token')
+
+
+def _login(account):
+    if type(account) is bool or account is None:
+        raise ValueError('ctrader 参数 account 要是字符串或整数')
+    if type(account) is int:
+        login = account
+    elif type(account) is str and account.isdigit() and account == str(int(account)):
+        login = int(account)
+    else:
+        raise ValueError('ctrader 参数 account 要是字符串或整数')
+    if login <= 0:
+        raise ValueError('Positive account login required')
+    return login
+
 
 @dataclass(frozen=True)
 class CTraderStoreConfig:
@@ -29,30 +54,46 @@ class CTraderStoreConfig:
             raise TypeError('account_provider must be callable')
 
 
-def build_adapter(config=None, *, account=None, client_id=None, client_secret=None,
-                  access_token=None, refresh_token=None, practice=None,
+def build_adapter(config=None, *, account=None, demo=None, credentials=None,
+                  client_id=None, client_secret=None, access_token=None, refresh_token=None, practice=None,
                   token_state=None, token_role=None, grant_id=None,
                   trader_id=None, strategy_id=None, economics=None, require_flat_on_connect=None,
                   queue_capacity=None, max_history_records=None, history_lookback_ms=None,
                   request_timeout_ms=None, evidence_spill_dir=None, evidence_hot_terminal=None,
                   evidence_spill_batch=None, evidence_spill_max_bytes=None):
     """Return versioned assembly data for the one TL NautilusStore; never connect."""
+    old = {name: value for name, value in dict(
+        practice=practice, client_id=client_id, client_secret=client_secret,
+        access_token=access_token, refresh_token=refresh_token).items() if value is not None}
+    if old:
+        raise ValueError(_OLD_FLAT[next(iter(old))])
     simple = any(value is not None for value in
-                 (account, client_id, client_secret, access_token, refresh_token, practice,
-                  token_state, token_role, grant_id, trader_id, strategy_id, economics,
+                 (account, demo, credentials, token_state, token_role, grant_id, trader_id, strategy_id, economics,
                   require_flat_on_connect, queue_capacity, max_history_records,
                   history_lookback_ms, request_timeout_ms, evidence_spill_dir, evidence_hot_terminal,
                   evidence_spill_batch, evidence_spill_max_bytes))
     if simple:
         if config is not None:
             raise ValueError('simple and native adapter config are mutually exclusive')
-        if type(practice) is not bool:
-            raise TypeError('practice must explicitly select demo (True) or live (False)')
+        if type(demo) is not bool:
+            raise ValueError('ctrader 要写明参数 demo：模拟环境 demo=True，实盘 demo=False')
+        login = _login(account)
+        wanted = 'ctrader 参数 credentials 要写成 {"client_id": ..., "client_secret": ..., "access_token": ..., "refresh_token": ...}'
+        if not isinstance(credentials, dict) or set(credentials) - set(_CREDENTIAL_KEYS):
+            raise ValueError(wanted)
+        seed = {name: credentials.get(name) for name in _CREDENTIAL_KEYS}
+        if not isinstance(seed['client_id'], str) or not seed['client_id'] or not isinstance(seed['client_secret'], str) or not seed['client_secret']:
+            raise ValueError(wanted)
+        managed = token_role == 'follower' or (token_state is not None and grant_id is not None and seed['access_token'] is None and seed['refresh_token'] is None)
+        if not managed and (seed['access_token'] is None or seed['refresh_token'] is None
+                            or not isinstance(seed['access_token'], str) or not seed['access_token']
+                            or not isinstance(seed['refresh_token'], str) or not seed['refresh_token']):
+            raise ValueError(wanted)
         from nautilus_trader.config import DataClientConfig, ExecutionClientConfig
         from nautilus_trader.live import LiveDataEngineConfig
         from nautilus_trader.common import Environment
         from nautilus_trader.model import TraderId, StrategyId, OmsType
-        credentials = CTraderCredentials(client_id, client_secret, access_token, refresh_token,
+        creds = CTraderCredentials(seed['client_id'], seed['client_secret'], seed['access_token'], seed['refresh_token'],
             state_path=token_state, grant_id=grant_id,
             role='owner' if token_role is None else token_role)
         transport = {name: value for name, value in dict(
@@ -63,10 +104,10 @@ def build_adapter(config=None, *, account=None, client_id=None, client_secret=No
             evidence_spill_batch=evidence_spill_batch, evidence_spill_max_bytes=evidence_spill_max_bytes).items()
             if value is not None}
         config = CTraderStoreConfig(
-            options=CTraderConfig(expected_login=account, symbols=(), credentials=credentials,
-                                  resolve_asset_classes=True, live=not practice, **transport),
+            options=CTraderConfig(expected_login=login, symbols=(), credentials=creds,
+                                  resolve_asset_classes=True, live=not demo, **transport),
             node_config=LiveNodeConfig(trader_id=TraderId('TL-001' if trader_id is None else trader_id),
-                environment=Environment.SANDBOX if practice else Environment.LIVE,
+                environment=Environment.SANDBOX if demo else Environment.LIVE,
                 data_engine=LiveDataEngineConfig(time_bars_build_with_no_updates=False),
                 data_clients={'CTRADER': DataClientConfig()},
                 exec_clients={'CTRADER': ExecutionClientConfig()}),
@@ -84,50 +125,24 @@ def build_adapter(config=None, *, account=None, client_id=None, client_secret=No
         raise RuntimeError('TradeLearn unified NautilusStore adapter API 2 required')
     if getattr(NautilusStore, '_tradelearn_store_interface', None) != 1:
         raise RuntimeError('TradeLearn Backtrader Store interface 1 required')
-    from nautilus_trader.model import BarType, BarAggregation, PriceType, OmsType, StrategyId
+    from nautilus_trader.model import OmsType, StrategyId
     from .session import CTraderAccountSession
     from .factories import CTraderDataClientFactory, CTraderExecutionClientFactory
-
-    def validate_feed(value):
-        if not isinstance(value, BarType):
-            raise TypeError('official BarType required')
-        if (str(value.instrument_id.venue) != 'CTRADER'
-                or str(value.instrument_id.symbol) not in session.options.symbols):
-            raise ValueError('subscription differs from configured cTrader symbols')
-        if (not value.is_internally_aggregated()
-                or value.spec.price_type not in (PriceType.BID, PriceType.ASK, PriceType.MID)
-                or value.spec.aggregation not in (BarAggregation.SECOND, BarAggregation.MINUTE,
-                                                 BarAggregation.HOUR, BarAggregation.DAY, BarAggregation.MILLISECOND,
-                                                 BarAggregation.WEEK, BarAggregation.MONTH, BarAggregation.YEAR)):
-            raise ValueError('cTrader requires NA internal time bars from BID/ASK/MID quotes')
 
     session = CTraderAccountSession(config.options)
     strategy_config = config.strategy_config or StrategyConfig(oms_type=OmsType.HEDGING)
     data_factory = CTraderDataClientFactory(config.options, session)
     exec_factory = CTraderExecutionClientFactory(config.options, session)
 
+    def validate_feed(value):
+        validate_quote_bar(value, venue='CTRADER', symbols=session.options.symbols)
+
     def compile_feed(*, dataname, timeframe=3, compression=1, price='mid'):
-        # TL TimeFrame integer values are converted only here, off the hot path.
-        aggregations = {2: 'MILLISECOND', 3: 'SECOND', 4: 'MINUTE', 5: 'DAY',
-                        6: 'WEEK', 7: 'MONTH', 8: 'YEAR'}
         if (not isinstance(dataname, str) or not dataname or dataname.strip() != dataname
                 or any(c in dataname for c in ('.', '\n', '\r', '\0'))):
             raise ValueError('Exact nonempty cTrader dataname required')
-        if type(timeframe) is not int or timeframe not in aggregations:
-            raise ValueError('A TL time-based timeframe representable by NA is required')
-        if type(compression) is not int or not 1 <= compression <= 2147483647:
-            raise ValueError('Positive bounded integer compression required')
-        if price not in ('bid', 'ask', 'mid'):
-            raise ValueError('cTrader supports bid, ask or mid prices')
-        step = compression
-        if timeframe == 2:
-            if compression % 1000:
-                raise ValueError('NA time bars require exact whole milliseconds')
-            step = compression // 1000
-        bar = BarType.from_str(f'{dataname}.CTRADER-{step}-{aggregations[timeframe]}-{price.upper()}-INTERNAL')
-        # Ask the pinned native model to check its own interval representation.
-        # Calendar aggregation remains owned by the NA clock, never this compiler.
-        bar.spec.get_interval_ns()
+        bar = compile_quote_bar(dataname=dataname, venue='CTRADER', timeframe=timeframe,
+                                compression=compression, price=price)
         if simple and dataname not in session.options.symbols:
             options = replace(session.options, symbols=(*session.options.symbols, dataname))
             session.options = data_factory.options = exec_factory.options = options

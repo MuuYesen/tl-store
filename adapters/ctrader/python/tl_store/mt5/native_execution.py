@@ -108,8 +108,9 @@ class MT5ExecutionClient(ExecutionClient):
 
     def _project_account(self, account):
         profile = self.options.profile
+        server = self.transport.gateway.server if self.transport is not None else profile.server
         if (account["login"], account["server"], account["trade_mode"], account["margin_mode"],
-                account["currency"]) != (profile.login, profile.server, 0, self.options.margin_mode,
+                account["currency"]) != (profile.login, server, 0, self.options.margin_mode,
                                           self.options.currency):
             raise MT5GatewayError("ACCOUNT_MISMATCH", "Unexpected account during MT5 funds reporting")
         equity, margin, free = (number(account[name]) for name in ("equity", "margin", "margin_free"))

@@ -22,8 +22,8 @@ def ns(value):
 ])
 def test_compiled_calendar_bar_reaches_single_tl_runtime(timeframe, dates, boundary):
     store=__import__("tradelearn_runtime", fromlist=["NautilusStore"]).NautilusStore(adapter='ctrader',account=100001,
-        client_id='synthetic-client',client_secret='synthetic-secret',
-        access_token='synthetic-access',refresh_token='synthetic-refresh',practice=True)
+        demo=True, credentials=dict(client_id='synthetic-client', client_secret='synthetic-secret',
+        access_token='synthetic-access', refresh_token='synthetic-refresh'))
     compiled=store.getdata(dataname='BTCUSDT',timeframe=timeframe).bar_type
     instrument=TestInstrumentProvider.btcusdt_perp_binance()
     bar_type=BarType.from_str(str(compiled).replace('BTCUSDT.CTRADER',str(instrument.id)))
