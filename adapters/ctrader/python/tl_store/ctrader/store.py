@@ -69,8 +69,9 @@ def build_adapter(config=None, *, account=None, client_id=None, client_secret=No
                 data_engine=LiveDataEngineConfig(time_bars_build_with_no_updates=False),
                 data_clients={'CTRADER': DataClientConfig()},
                 exec_clients={'CTRADER': ExecutionClientConfig()}),
-            strategy_config=StrategyConfig(strategy_id=StrategyId(
-                'TL-001' if strategy_id is None else strategy_id),oms_type=OmsType.HEDGING))
+            # Without a strategy_id TradeLearn names the strategy after its class.
+            strategy_config=StrategyConfig(strategy_id=None if strategy_id is None else StrategyId(strategy_id),
+                                           oms_type=OmsType.HEDGING))
     if not isinstance(config, CTraderStoreConfig):
         raise TypeError('CTraderStoreConfig required')
     try:
@@ -81,6 +82,8 @@ def build_adapter(config=None, *, account=None, client_id=None, client_secret=No
         raise RuntimeError('TradeLearn unified NautilusStore adapter API 2 required')
     if getattr(NautilusStore, '_tradelearn_store_interface', None) != 1:
         raise RuntimeError('TradeLearn Backtrader Store interface 1 required')
+    if getattr(NautilusStore, '_tradelearn_default_strategy_id', None) is not True:
+        raise RuntimeError('upgrade trade-learn: this tl-store leaves the default strategy ID to TradeLearn')
     from nautilus_trader.model import BarType, BarAggregation, PriceType, OmsType, StrategyId
     from .session import CTraderAccountSession
     from .factories import CTraderDataClientFactory, CTraderExecutionClientFactory
@@ -99,8 +102,7 @@ def build_adapter(config=None, *, account=None, client_id=None, client_secret=No
             raise ValueError('cTrader requires NA internal time bars from BID/ASK/MID quotes')
 
     session = CTraderAccountSession(config.options)
-    strategy_config = config.strategy_config or StrategyConfig(
-        strategy_id=StrategyId('TL-001'), oms_type=OmsType.HEDGING)
+    strategy_config = config.strategy_config or StrategyConfig(oms_type=OmsType.HEDGING)
     data_factory = CTraderDataClientFactory(config.options, session)
     exec_factory = CTraderExecutionClientFactory(config.options, session)
 
