@@ -229,7 +229,8 @@ class MT5DataClient(MarketDataClient):
     async def _subscribe_instrument_status(self, command):
         self._contract(command.instrument_id)
         if self._collector_mode:
-            if self._mt5_options.profile.server == "ICMarketsSC-Demo" and self._calendar_task is None:
+            server = getattr(self._mt5_source, "server", None) or self._mt5_options.profile.server
+            if server == "ICMarketsSC-Demo" and self._calendar_task is None:
                 close = self._publish_calendar(command.instrument_id)
                 self._calendar_task = self.create_task(
                     self._calendar_loop(command.instrument_id, close), "mt5-broker-calendar")
@@ -363,10 +364,20 @@ class MT5DataClient(MarketDataClient):
 
     async def _request_bars(self, request):
         if not self._collector_mode:
+            from .bar_history import _PERIODS
+            bar_type = request.bar_type
+            native = _PERIODS.get((bar_type.spec.aggregation, bar_type.spec.step))
+            if (bar_type.is_internally_aggregated() or native is None
+                    or str(bar_type.spec.price_type) != "BID"):
+                raise ValueError(
+                    "MT5 native history covers only M1/M5/M15/M30/H1/H4/D1 BID bars; "
+                    "INTERNAL quote bars and other periods have no warmup history"
+                )
             return await super()._request_bars(request)
         self._contract(request.bar_type.instrument_id)
+        server = getattr(self._mt5_source, "server", None) or self._mt5_options.profile.server
         bars, metadata, start, end, received_ns = await native_bars(
-            request, self._bars_gateway, server=self._mt5_options.profile.server)
+            request, self._bars_gateway, server=server)
         self._handle_response(BarsResponse(
             self.client_id, request.bar_type, bars, request.request_id, received_ns,
             start=start, end=end, params={"observation_metadata": metadata},

@@ -17,10 +17,10 @@ python -m pip install "trade-learn[nautilus,tl-store]"
 
 ## 独立安装
 
-当前版本为 **0.2.7（Alpha）**，使用 CPython **3.13 或 3.14**：
+当前版本为 **0.2.10（Alpha）**，使用 CPython **3.13 或 3.14**：
 
 ```sh
-python -m pip install "tl-store==0.2.7"
+python -m pip install "tl-store==0.2.10"
 python -m pip check
 ```
 
@@ -69,7 +69,7 @@ Nautilus 标准行情与执行工厂可装配只读观测。MT5 的 `MT5Executio
 发布核对时，交易端 `market_intents` 的提交键对应网关 `outcomes` 的 `mt5:` 键。网关撤单键为 `mt5-cancel:<login>:<magic>:<client_order_id>:<ticket>`。每条撤单记录归属同一账户下的原提交键，已结算时需匹配已确认的券商票据；缺少结果的网关记录仍属于未决。
 执行实例须使用独立持久目录。未决意图会阻止重启后开启执行，待经券商订单和成交对账处理。
 候选数据与执行客户端使用当前会话两条新鲜报价校准券商时钟。回放报价保留在原生采集路径，实时秒线从校准后的新报价开始。
-候选执行工厂已通过正式 NautilusTrader `2.0.0rc7` 的离线 LiveNode 装配和回环执行测试。`tl_store.mt5.store.build_adapter` 可离线验证 Store API 2 和 BTCUSD 一秒 mid 行情装配。装配要求独立的只读与执行监听端口及令牌，以及保留未决订单的原生对账策略。
+候选执行工厂已通过正式 NautilusTrader `2.0.0rc7` 的离线 LiveNode 装配和回环执行测试。`tl_store.mt5.store.build_adapter` 可离线验证 Store API 2。简洁接入为 `adapter="mt5", account, demo=True, credentials{data_token,trade_token}`；服务器名由网关 hello 回报，两路须一致。行情与 cTrader 一样由 Nautilus 按报价做 INTERNAL 聚合，支持同一组周期、步长和 bid/ask/mid；`price=last` 明确拒绝。预热历史只有 MT5 原生周期 M1/M5/M15/M30/H1/H4/D1 的 BID，其他周期没有历史时明确说明。整段 `MT5StoreConfig` 旧路径行为保持。装配要求独立的只读与执行监听端口及令牌，以及保留未决订单的原生对账策略。MT5 真实连接未在本版本验证。
 启动与重连候选按券商订单、成交、稳定持仓标识对账。使用独立查询补齐窗口边界的开仓或平仓成交，核对活动委托和持仓在读取期间保持一致。
 适配器确认成交时会保存券商原始时间和 UTC 结果，重连按原订单或成交票号读回。缺失有效时钟证据或存在未决意图时停止启动。
 适配器声明 `tradelearn.store_adapters` 中的 `mt5 = tl_store.mt5:build_adapter`。发现入口不会读凭据、打开网络或启用交易。使用配置装配前须安装 MT5 可选依赖 `tl-store[mt5]`；cTrader 的 API 和安装路径继续沿用。

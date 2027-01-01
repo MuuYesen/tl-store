@@ -400,7 +400,9 @@ class MT5MarketExecution:
         self._clock_ready = asyncio.Event()
         self._clock_error = None
         self.gateway = MT5Gateway(config.profile, config.token, readonly=False, timeout=config.timeout)
-        self._scope = f"{config.profile.server}:{config.profile.login}"
+        # Old configs already know the server; discovery fills the same value after hello.
+        self._scope = (f"{config.profile.server}:{config.profile.login}"
+                       if config.profile.server else None)
         self._db = None
         self._lock = asyncio.Lock()
         self.recovered_position = None
@@ -443,8 +445,9 @@ class MT5MarketExecution:
                 "position_id INTEGER, recorded_ns INTEGER NOT NULL, clock_offset_ns INTEGER, "
                 "PRIMARY KEY (scope, intent))"
             )
-            self.prune_settled(force=True, startup=True)
             await self.gateway.__aenter__()
+            self._scope = f"{self.gateway.server}:{self.config.profile.login}"
+            self.prune_settled(force=True, startup=True)
             account = self.gateway.account
             if (type(account.get("margin_mode")) is not int
                     or account["margin_mode"] != self.config.margin_mode
