@@ -360,3 +360,79 @@ def test_prepare_on_tradelearn_keeps_identity_and_same_symbol_feeds(monkeypatch)
     assert str(store.strategy_config.strategy_id) == "MyStrategy-001"
     assert store.data_factories["MT5"].options.profile.symbols == ("BTCUSD",)
     assert str(feed.bar_type) == "BTCUSD.MT5-1-SECOND-MID-INTERNAL"
+
+
+def test_simple_path_uses_the_default_state_dir_and_rejects_the_parameter(monkeypatch):
+    from pathlib import Path
+    binding = _simple_mt5(monkeypatch)
+    assert binding["state_dir"] == Path.home() / ".tradelearn" / "mt5" / "53092700"
+    with pytest.raises(TypeError):
+        build_mt5(account="53092700", demo=True, credentials=_SIMPLE_CREDENTIALS,
+                  state_dir="/tmp/mt5-state")
+
+
+_DUAL_QUOTES = (
+    ("2024-01-02T00:00:00.100", 100, 102),
+    ("2024-01-02T00:00:00.600", 104, 106),
+    ("2024-01-02T00:00:01.100", 98, 100),
+    ("2024-01-02T00:00:01.600", 110, 112),
+    ("2024-01-02T00:00:02.100", 108, 110),
+    ("2024-01-02T00:00:50.000", 100, 102),
+    ("2024-01-02T00:01:00.100", 120, 122),
+)
+
+
+def _ns_frac(stamp):
+    return int(datetime.fromisoformat(stamp).replace(tzinfo=timezone.utc).timestamp() * 1_000_000_000)
+
+
+@pytest.mark.parametrize("venue", VENUES)
+def test_one_second_and_one_minute_subscriptions_only_emit_their_own_bars(venue):
+    instrument = _instrument()
+    second = BarType.from_str(str(compile_quote_bar(
+        dataname="BTCUSD", venue=venue, timeframe=3, compression=1, price="mid"
+    )).replace(f"BTCUSD.{venue}", str(instrument.id)))
+    minute = BarType.from_str(str(compile_quote_bar(
+        dataname="BTCUSD", venue=venue, timeframe=4, compression=1, price="mid"
+    )).replace(f"BTCUSD.{venue}", str(instrument.id)))
+    seen = {second: [], minute: []}
+
+    class Subscriber(Strategy):
+        def on_start(self):
+            self.subscribe_bars(second)
+            self.subscribe_bars(minute)
+
+        def on_bar(self, bar):
+            seen[bar.bar_type].append(bar)
+
+    quotes = [QuoteTick(instrument.id, instrument.make_price(bid), instrument.make_price(ask),
+                        instrument.make_qty(1), instrument.make_qty(1), _ns_frac(stamp), _ns_frac(stamp))
+              for stamp, bid, ask in _DUAL_QUOTES]
+    native = BacktestEngine(BacktestEngineConfig(
+        bypass_logging=True, run_analysis=False,
+        data_engine=DataEngineConfig(time_bars_build_with_no_updates=False,
+                                     time_bars_skip_first_non_full_bar=False)))
+    try:
+        native.add_venue(instrument.id.venue, OmsType.NETTING, AccountType.MARGIN,
+                         [Money(1_000_000, Currency.from_str("USDT"))],
+                         fee_model=FixedFeeModel(Money(0, Currency.from_str("USDT"))))
+        native.add_instrument(instrument)
+        native.add_strategy(Subscriber())
+        native.add_data(quotes)
+        native.run()
+        second_bars, minute_bars = seen[second], seen[minute]
+        assert second_bars and minute_bars
+        assert all(bar.bar_type == second for bar in second_bars)
+        assert all(bar.bar_type == minute for bar in minute_bars)
+        assert [bar.ts_event for bar in second_bars] == list(dict.fromkeys(bar.ts_event for bar in second_bars))
+        assert [bar.ts_event for bar in minute_bars] == list(dict.fromkeys(bar.ts_event for bar in minute_bars))
+        assert len(second_bars) == len(native.cache.bars(second))
+        assert len(minute_bars) == len(native.cache.bars(minute))
+        assert len(second_bars) > len(minute_bars)
+        first_minute = minute_bars[0]
+        assert float(first_minute.open) == 101
+        assert float(first_minute.high) == 111
+        assert float(first_minute.low) == 99
+        assert float(first_minute.close) == 101
+    finally:
+        native.dispose()

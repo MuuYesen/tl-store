@@ -159,7 +159,7 @@ def _assemble(config):
 
 
 def build_adapter(config=None, *, account=None, demo=None, credentials=None,
-                  data_url=None, trade_url=None, currency=None, magic=None, state_dir=None,
+                  data_url=None, trade_url=None, currency=None, magic=None,
                   practice=None, server=None, token=None, data_token=None, trade_token=None):
     """Assemble the API 2 binding without opening either gateway connection."""
     old = {name: value for name, value in dict(
@@ -168,7 +168,7 @@ def build_adapter(config=None, *, account=None, demo=None, credentials=None,
     if old:
         raise ValueError(_OLD_FLAT[next(iter(old))])
     simple = any(value is not None for value in
-                 (account, demo, credentials, data_url, trade_url, currency, magic, state_dir))
+                 (account, demo, credentials, data_url, trade_url, currency, magic))
     if simple:
         if config is not None:
             raise ValueError("simple and native adapter config are mutually exclusive")
@@ -188,12 +188,7 @@ def build_adapter(config=None, *, account=None, demo=None, credentials=None,
             raise ValueError("mt5 参数 data_url/trade_url 要是字符串")
         currency = "USD" if currency is None else currency
         magic = 990000011 if magic is None else magic
-        if state_dir is None:
-            state_dir = Path.home() / ".tradelearn" / "mt5" / str(login)
-        else:
-            state_dir = Path(state_dir)
-        if not state_dir.is_absolute():
-            raise ValueError("MT5 Store and its separate broker intent journal require an exact persistent state directory")
+        state_dir = Path.home() / ".tradelearn" / "mt5" / str(login)
         binding = ServerBinding()
         pending = dict(login=login, data_url=data_url, trade_url=trade_url,
                        data_token=credentials["data_token"], trade_token=credentials["trade_token"],
