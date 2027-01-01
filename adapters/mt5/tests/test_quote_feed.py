@@ -298,3 +298,65 @@ def test_mt5_simple_path_requires_prepare_capable_tradelearn(monkeypatch):
         build_mt5(account="53092700", demo=True,
                   credentials={"data_token": "unrelated-read-only-bearer",
                                "trade_token": "unrelated-execution-bearer"})
+
+
+_SIMPLE_CREDENTIALS = {"data_token": "unrelated-read-only-bearer",
+                       "trade_token": "unrelated-execution-bearer"}
+
+
+def _simple_mt5(monkeypatch):
+    import tl_store.mt5.store as store
+    monkeypatch.setattr(store, "require_store_prepare", lambda: None)
+    return build_mt5(account="53092700", demo=True, credentials=_SIMPLE_CREDENTIALS)
+
+
+def test_prepare_keeps_the_class_name_strategy_id(monkeypatch):
+    from types import SimpleNamespace
+    from nautilus_trader.model import InstrumentId, StrategyId
+
+    binding = _simple_mt5(monkeypatch)
+    store = SimpleNamespace(
+        strategy_config=StrategyConfig(strategy_id=StrategyId("MyStrategy-001"), oms_type=OmsType.HEDGING),
+        config=binding["config"], data_factories=binding["data_factories"],
+        exec_factories=binding["exec_factories"])
+    prepared = binding["prepare"]([InstrumentId.from_str("BTCUSD.MT5")])
+    assert set(prepared) == {"config", "data_factories", "exec_factories"}
+    for name, value in prepared.items():
+        setattr(store, name, value)
+    assert str(store.strategy_config.strategy_id) == "MyStrategy-001"
+
+
+def test_prepare_accepts_two_feeds_on_the_same_instrument(monkeypatch):
+    binding = _simple_mt5(monkeypatch)
+    second = binding["compile_feed"](dataname="BTCUSD", timeframe=3, compression=1, price="mid")
+    minute = binding["compile_feed"](dataname="BTCUSD", timeframe=4, compression=1, price="mid")
+    assert str(second) == "BTCUSD.MT5-1-SECOND-MID-INTERNAL"
+    assert str(minute) == "BTCUSD.MT5-1-MINUTE-MID-INTERNAL"
+    prepared = binding["prepare"]([second.instrument_id, minute.instrument_id])
+    assert prepared["data_factories"]["MT5"].options.profile.symbols == ("BTCUSD",)
+    assert prepared["exec_factories"]["MT5"].options.profile.symbols == ("BTCUSD",)
+    from nautilus_trader.model import InstrumentId
+    with pytest.raises(ValueError, match="single identical instrument"):
+        binding["prepare"]([second.instrument_id, InstrumentId.from_str("ETHUSD.MT5")])
+
+
+def test_prepare_on_tradelearn_keeps_identity_and_same_symbol_feeds(monkeypatch):
+    pytest.importorskip("tradelearn_runtime")
+    import inspect
+    from tradelearn_runtime.store import NautilusStore
+    if "self._prepare_feeds" not in inspect.getsource(NautilusStore):
+        pytest.skip("trade-learn prepare required")
+    from nautilus_trader.model import StrategyId
+
+    store = NautilusStore(adapter="mt5", account="53092700", demo=True, credentials=_SIMPLE_CREDENTIALS)
+    store._set_identity(StrategyConfig(strategy_id=StrategyId("MyStrategy-001"),
+                                       **getattr(store, "_identity_options", {})))
+    feed = store.getdata(dataname="BTCUSD", timeframe=3, compression=1, price="mid")
+    instrument_id = feed.bar_type.instrument_id
+    prepared = store._prepare_feeds([instrument_id, instrument_id])
+    assert set(prepared) == {"config", "data_factories", "exec_factories"}
+    for name, value in prepared.items():
+        setattr(store, name, value)
+    assert str(store.strategy_config.strategy_id) == "MyStrategy-001"
+    assert store.data_factories["MT5"].options.profile.symbols == ("BTCUSD",)
+    assert str(feed.bar_type) == "BTCUSD.MT5-1-SECOND-MID-INTERNAL"

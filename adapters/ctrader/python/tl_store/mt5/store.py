@@ -201,13 +201,12 @@ def build_adapter(config=None, *, account=None, demo=None, credentials=None,
         assembled = _assemble(_simple_config(**pending, symbol=_PLACEHOLDER_SYMBOL))
 
         def prepare(instrument_ids):
-            ids = list(instrument_ids)
+            ids = list(dict.fromkeys(instrument_ids))
             if len(ids) != 1:
                 raise ValueError("MT5 Store requires one exact demo account and a single identical instrument")
             symbol = ids[0].symbol.value if hasattr(ids[0], "symbol") else str(ids[0]).partition(".")[0]
             rebuilt = _assemble(_simple_config(**pending, symbol=symbol))
-            return {name: rebuilt[name] for name in
-                    ("config", "data_factories", "exec_factories", "strategy_config", "state_dir", "account_id")}
+            return {name: rebuilt[name] for name in ("config", "data_factories", "exec_factories")}
 
         assembled["prepare"] = prepare
         return assembled
