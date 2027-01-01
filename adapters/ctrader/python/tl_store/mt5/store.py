@@ -7,8 +7,9 @@ from pathlib import Path
 from nautilus_trader.common import Environment
 from nautilus_trader.config import StrategyConfig
 from nautilus_trader.live import LiveNodeConfig, SubmissionRecoveryPolicy
-from nautilus_trader.model import AssetClass, BarType, InstrumentId, OmsType, StrategyId, Symbol, Venue
+from nautilus_trader.model import AssetClass, BarType, InstrumentId, OmsType, Symbol, Venue
 
+from .._tradelearn import require_tradelearn
 from .execution import MT5ExecutionConfig
 from .gateway import MT5Gateway, private_endpoint
 from .market_data import MT5DataClientFactory, MT5DataConfig
@@ -69,6 +70,7 @@ def build_adapter(config):
     """Assemble the API 2 binding without opening either gateway connection."""
     if not isinstance(config, MT5StoreConfig):
         raise TypeError("MT5StoreConfig required")
+    require_tradelearn()
     profile = config.execution.profile
     symbol, = profile.symbols
     instrument_id = InstrumentId(Symbol(symbol), Venue("MT5"))
@@ -94,8 +96,7 @@ def build_adapter(config):
     return dict(
         api_version=2, config=config.node_config, state_dir=config.state_dir,
         account_id=f"MT5-{profile.login}",
-        strategy_config=config.strategy_config or StrategyConfig(
-            strategy_id=StrategyId("MT5ICSECOND-001"), oms_type=OmsType.HEDGING),
+        strategy_config=config.strategy_config or StrategyConfig(oms_type=OmsType.HEDGING),
         data_factories={"MT5": MT5DataClientFactory(config.market_data, AssetClass.CRYPTOCURRENCY,
                                                   qualification_only=not config.allow_demo_read,
                                                   expected_currency=config.execution.currency,

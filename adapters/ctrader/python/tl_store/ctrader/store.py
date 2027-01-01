@@ -5,6 +5,7 @@ from typing import Callable
 from nautilus_trader.live import LiveNodeConfig
 from nautilus_trader.config import StrategyConfig
 from .config import CTraderConfig, CTraderCredentials
+from .._tradelearn import require_tradelearn
 
 @dataclass(frozen=True)
 class CTraderStoreConfig:
@@ -69,10 +70,12 @@ def build_adapter(config=None, *, account=None, client_id=None, client_secret=No
                 data_engine=LiveDataEngineConfig(time_bars_build_with_no_updates=False),
                 data_clients={'CTRADER': DataClientConfig()},
                 exec_clients={'CTRADER': ExecutionClientConfig()}),
-            strategy_config=StrategyConfig(strategy_id=StrategyId(
-                'TL-001' if strategy_id is None else strategy_id),oms_type=OmsType.HEDGING))
+            # Without a strategy_id TradeLearn names the strategy after its class.
+            strategy_config=StrategyConfig(strategy_id=None if strategy_id is None else StrategyId(strategy_id),
+                                           oms_type=OmsType.HEDGING))
     if not isinstance(config, CTraderStoreConfig):
         raise TypeError('CTraderStoreConfig required')
+    require_tradelearn()
     try:
         from tradelearn_runtime.store import NautilusStore
     except ImportError:
@@ -99,8 +102,7 @@ def build_adapter(config=None, *, account=None, client_id=None, client_secret=No
             raise ValueError('cTrader requires NA internal time bars from BID/ASK/MID quotes')
 
     session = CTraderAccountSession(config.options)
-    strategy_config = config.strategy_config or StrategyConfig(
-        strategy_id=StrategyId('TL-001'), oms_type=OmsType.HEDGING)
+    strategy_config = config.strategy_config or StrategyConfig(oms_type=OmsType.HEDGING)
     data_factory = CTraderDataClientFactory(config.options, session)
     exec_factory = CTraderExecutionClientFactory(config.options, session)
 

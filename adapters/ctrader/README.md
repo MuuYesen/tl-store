@@ -12,7 +12,7 @@ cTrader是 **TradeLearn适配器集合TL-Store** 的首个内置组件，导入�
 
 TradeLearn绑定由 `build_adapter` 提供（adapter API 2／Backtrader interface 1）。简洁参数为 `account`、`client_id`、`client_secret`、`access_token`、`refresh_token`、`practice`。`account` 是正整数**券商登录号**，不是内部cTrader账户ID，认证后解析并校验后者；`practice=True`为Demo，`False`为Live，不能隐式切换环境。
 
-已有托管凭据可使用 `token_state`、`grant_id`、`token_role`，复用同一OAuth状态。可选参数 `trader_id`、`strategy_id`、`economics`、`require_flat_on_connect`、`queue_capacity`、`max_history_records`、`history_lookback_ms`、`request_timeout_ms` 映射原配置，不另建账户声明。未知、冲突、错型参数拒绝；交易仍需账户绑定的费用证据，版本匹配不能绕过该门。
+已有托管凭据可使用 `token_state`、`grant_id`、`token_role`，复用同一OAuth状态。可选参数 `trader_id`、`strategy_id`、`economics`、`require_flat_on_connect`、`queue_capacity`、`max_history_records`、`history_lookback_ms`、`request_timeout_ms` 映射原配置，不另建账户声明。未知、冲突、错型参数拒绝；交易仍需账户绑定的费用证据，版本匹配不能绕过该门。不填 `strategy_id` 时由 TradeLearn 按策略类名生成（需 trade-learn>=0.6.0；旧版启动即报错并提示升级）；MT5 的 `MT5StoreConfig` 不带 `strategy_config` 时同样。
 
 高级 `CTraderStoreConfig` 组合 `CTraderConfig`、官方 `LiveNodeConfig`、可选 `StrategyConfig`、本地状态目录和权威账户provider。数据／执行客户端各配置一个 `CTRADER`。高级配置与简洁参数互斥。
 
